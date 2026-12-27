@@ -384,7 +384,7 @@
       var nextQuery = Object.assign({}, query || {});
       if (cursor) nextQuery.cursor = cursor;
       return client.get(uri, { query: nextQuery }).then(function (envelope) {
-        var data = envelopeData(envelope, uri);
+        var data = envelopeData(envelope, root.ConversationProfileSchema.resourceLabel(uri));
         var pageItems = Array.isArray(data.items) ? data.items : [];
         items = items.concat(pageItems.map(clone));
         total = Math.max(total, Number(data.total) || 0, items.length);

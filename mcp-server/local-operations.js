@@ -22,7 +22,7 @@ function localPath(value, directory) {
 function assertInside(directory, target) {
   const relative = path.relative(directory, target);
   if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
-    throw new Error('文件路径必须位于配置的工作目录内');
+    throw Object.assign(new Error('文件路径必须位于配置的工作目录内'), { code: 'FORBIDDEN', reason: 'PATH_OUTSIDE_WORKSPACE' });
   }
 }
 

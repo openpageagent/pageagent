@@ -134,6 +134,7 @@ class AuthStore {
     this.checkRate(address);
     try {
       contract.authFrame(message); this.checkOrigin(message, origin);
+      if (message.clientId.startsWith('http:')) contract.fail('RESERVED_CLIENT_ID', 'http: 前缀保留给服务端 HTTP 身份', 'FORBIDDEN');
       const state = await this.read();
       if (message.expectedServerId && message.expectedServerId !== state.serverId) contract.fail('SERVER_ID_CHANGED', '服务端身份变化', 'DEPENDENCY_CHANGED');
       let pairingId = message.pairingId; let token, communicationKey;

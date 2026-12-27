@@ -382,18 +382,18 @@
     event = event || {};
     var detail = event.detail && typeof event.detail === 'object' ? event.detail : {};
     var provided = String(detail.displayName || '').trim();
-    if (provided && !/^(?:GET|POST|PUT|PATCH|DELETE|OPTIONS)(?:\s|$)|^ASK_USER$|^执行资源操作$/i.test(provided)) return provided;
     var name = toolEventName(event);
     if (name === 'ASK_USER') return '请求用户输入';
-    if (typeof event.operation === 'string' && event.operation.trim()) return event.operation.trim();
+    if (typeof event.operation === 'string' && /[\u3400-\u9fff]/.test(event.operation) && !event.operation.includes('/')) return event.operation.trim();
     var listView = rootRef && rootRef.PageAgentConversationListView;
     var args = toolEventArguments(event);
     var described = listView && typeof listView.describeOperation === 'function'
-      ? listView.describeOperation(name || detail.method, args.uri || detail.canonicalUri)
+      ? listView.describeOperation(detail.method || name, event.requestTarget || detail.requestTarget || args.uri || detail.canonicalUri)
       : '';
     if (described) return described;
+    if (/[\u3400-\u9fff]/.test(provided) && !provided.includes('/') && provided !== '执行资源操作') return provided;
     if (listView && typeof listView.toolTitle === 'function') return listView.toolTitle(name);
-    return name ? '调用工具 ' + name : '工具调用';
+    return '工具调用';
   }
 
   function toolEventDetailValue(event) {
@@ -403,7 +403,7 @@
       ? event.call : (detail.call && typeof detail.call === 'object' ? detail.call : {});
     var args = toolEventArguments(event);
     var name = toolEventName(event);
-    var target = detail.target || '';
+    var target = detail.target || event.requestTarget || detail.requestTarget || args.uri || detail.canonicalUri || '';
     var invocation = {
       name: name,
       displayName: toolEventDisplayName(event) || String(event.title || '').trim() || '工具调用',

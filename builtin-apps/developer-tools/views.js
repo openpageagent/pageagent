@@ -13,7 +13,8 @@ function select(items, value) {
 }
 function button(title, action) { const node = element('button'); node.type = 'button'; node.textContent = title; node.addEventListener('click', action); return node; }
 function copyButton(control) {
-  const node = button('复制', () => copyText(control.value)); node.setAttribute('aria-label', '复制' + (control.getAttribute('aria-label') || '内容')); return node;
+  const node = button('复制', () => { if (control.value) void copyText(control.value); else control.focus(); });
+  node.setAttribute('aria-label', '复制' + (control.getAttribute('aria-label') || '内容')); return node;
 }
 function label(title, control, withCopy = true) {
   const node = element('div', 'view-field'), caption = element('label');
@@ -55,17 +56,20 @@ export function createToolViews(container, { request, permitted, message, create
   const stale = Symbol('stale');
   function schedule(work, delay = 180) {
     clearTimeout(timer); const ticket = ++revision;
+    message('');
     timer = setTimeout(() => {
       queue = queue.catch(() => {}).then(async () => {
         if (ticket !== revision || !permitted() || !current) return;
         const call = async (id, operation, value = '', options = {}) => {
           if (ticket !== revision || !permitted()) throw stale;
           const tool = catalog.find(item => item.id === id);
-          const result = await request('POST', tool.operationUris[operation], { input: value, options });
+          let result;
+          try { result = await request('POST', tool.operationUris[operation], { input: value, options }); }
+          catch (error) { if (ticket !== revision || !permitted()) throw stale; throw error; }
           if (ticket !== revision || !permitted()) throw stale;
           return result.value;
         };
-        try { await work(call); if (ticket === revision) message(''); }
+        try { message('正在处理…'); await work(call); if (ticket === revision) message(''); }
         catch (error) { if (error !== stale && ticket === revision) message(error.message, true); }
       });
     }, delay);
@@ -128,7 +132,7 @@ export function createToolViews(container, { request, permitted, message, create
     for (const base of [2, 8, 10, 16, 60, 64]) {
       const row = element('div', 'linked-row'), choice = select(Array.from({ length: 63 }, (_, index) => [index + 2, index + 2 + ' 进制']), base), control = input();
       const index = rows.length; choice.setAttribute('aria-label', '进制'); control.setAttribute('aria-label', base + ' 进制数值'); row.append(control, choice, copyButton(control)); rows.push({ base: choice, control }); container.append(row);
-      attachRefresh(control, () => { source = index; update(); }); choice.addEventListener('change', update);
+      attachRefresh(control, () => { source = index; update(); }); choice.addEventListener('change', () => { control.setAttribute('aria-label', choice.value + ' 进制数值'); update(); });
     }
     settings.append(label('字符表（64 个不同字符）', alphabet), button('重置字符表', () => { alphabet.value = current.fields.alphabet.default; update(); })); attachRefresh(alphabet, update);
     actions.append(button('更多进制', () => more.showModal()), button('清空', () => { clearControls(rows.map(row => row.control)); update(); }));
@@ -158,6 +162,7 @@ export function createToolViews(container, { request, permitted, message, create
       for (const [control, spec] of [[length, specs.length], [count, specs.count]]) {
         if (!control.checkValidity()) throw new Error(spec.title + '须为 ' + spec.minimum + '–' + spec.maximum + ' 的整数');
       }
+      if (!alphabetValue && length.valueAsNumber && count.valueAsNumber) throw new Error('请先选择或输入字符');
       return { alphabet: alphabetValue, length: length.valueAsNumber, count: count.valueAsNumber };
     };
     const formatOptions = () => ({ outputFormat: format.value,
@@ -180,6 +185,7 @@ export function createToolViews(container, { request, permitted, message, create
     };
     const update = (generate = false, delay = 180) => {
       if (generate) raw = null;
+      output.control.value = '';
       syncFormat();
       schedule(async call => {
         const ticket = revision;
@@ -236,9 +242,9 @@ export function createToolViews(container, { request, permitted, message, create
     let groups = [], group;
     const swap = button('⇄', () => { if (to.value === 'all') return; const old = from.value; from.value = to.value; to.value = old; update(); }); swap.setAttribute('aria-label', '交换单位');
     [value, from, to, swap].forEach(control => { control.disabled = true; });
-    const update = () => { swap.disabled = !group || to.value === 'all'; output.replaceChildren(); if (!group || !value.value) { revision++; return; } schedule(async call => {
+    const update = () => { swap.disabled = !group || to.value === 'all'; output.replaceChildren(); if (!group || !value.value) { clearControls([]); return; } schedule(async call => {
       const result = await call('unit', 'convert', value.value, { group: group.id, from: from.value, to: to.value }); output.replaceChildren();
-      if (typeof result === 'string') { const equation = element('p', 'unit-equation'); equation.textContent = value.value + ' ' + from.value + ' = ' + result; output.append(equation); }
+      if (typeof result === 'string') { const equation = element('div', 'unit-equation'); equation.append(value.value + ' ' + from.value + ' = ' + result, button('复制结果', () => copyText(result))); output.append(equation); }
       else for (const [key, item] of Object.entries(result)) { const control = input(item); control.readOnly = true; output.append(label(key, control)); }
     }); };
     const choose = item => { group = item; from.replaceChildren(...item.units.map(unit => new Option(unit, unit))); to.replaceChildren(new Option('全部', 'all'), ...item.units.map(unit => new Option(unit, unit))); from.value = item.main; to.value = 'all'; update(); };
@@ -278,7 +284,7 @@ export function createToolViews(container, { request, permitted, message, create
       for (const [key, title] of [['formatted', '标准时间(秒)'], ['seconds', 'Unix时间戳(秒)'], ['formattedMilliseconds', '标准时间(毫秒)'], ['milliseconds', 'Unix时间戳(毫秒)']]) {
         const row = element('tr'), name = element('td'), data = element('td'), link = element('a'), action = element('td'); name.textContent = title;
         link.href = '#'; link.title = '复制'; link.setAttribute('aria-label', '复制' + title); link.addEventListener('click', event => { event.preventDefault(); copyValue(link.textContent); });
-        const load = button('加载', () => { source.value = link.textContent; update(); }); load.hidden = true;
+        const load = button('加载', () => { kind.value = unitNames[key] ? key : 'auto'; source.value = link.textContent; update(); source.focus(); }); load.hidden = true;
         data.append(link); action.append(load); row.append(name, data, action); exampleBody.append(row); exampleRows.push({ key, link, load });
       }
       const update = () => {
@@ -290,11 +296,9 @@ export function createToolViews(container, { request, permitted, message, create
         if (source.value) { if (clear.parentNode !== inputRow) inputRow.append(clear); } else clear.remove();
         if (!source.value.trim()) return;
         schedule(async call => {
-          try {
-            const value = await call('time', 'timestamp', source.value, { zone: zone.value, sourceZone: zone.value, unit: kind.value });
-            for (const [key, row] of rows) { row.control.value = value.display[key]; row.field.append(row.copy); }
-            kind.options[0].text = '自动识别类型:' + unitNames[value.autoUnit];
-          } catch (error) { if (error === stale) throw error; for (const row of rows.values()) row.control.value = error.message; throw error; }
+          const value = await call('time', 'timestamp', source.value, { zone: zone.value, sourceZone: zone.value, unit: kind.value });
+          for (const [key, row] of rows) { row.control.value = value.display[key]; row.field.append(row.copy); }
+          kind.options[0].text = '自动识别类型 · ' + unitNames[value.autoUnit];
         });
       };
       let clockTimer;
@@ -341,11 +345,9 @@ export function createToolViews(container, { request, permitted, message, create
         footer.replaceChildren(currentButton);
         if (!now && !rows[source].control.value.trim()) return;
         schedule(async call => {
-          try {
-            const origin = rows[source].zone.value;
-            if (now) rows[source].control.value = (await call('time', 'now', '', { zone: origin })).formatted;
-            converted = await call('time', 'timezone', rows[source].control.value, { sourceZone: origin, zone: 'all' }); paint();
-          } catch (error) { if (error === stale) throw error; rows.forEach((row, index) => { if (index !== source) row.control.value = error.message; }); throw error; }
+          const origin = rows[source].zone.value;
+          if (now) rows[source].control.value = (await call('time', 'now', '', { zone: origin })).formatted;
+          converted = await call('time', 'timezone', rows[source].control.value, { sourceZone: origin, zone: 'all' }); paint();
         });
       };
       for (const zone of [...new Set([browserZone, 'Asia/Shanghai', 'Europe/London', 'Asia/Tokyo', 'America/Chicago', 'Europe/Berlin', 'Africa/Cairo', 'Asia/Calcutta'])].slice(0, 7)) {
@@ -388,7 +390,7 @@ export function createToolViews(container, { request, permitted, message, create
             catch (error) { if (error === stale) throw error; card.error.textContent = error.message; }
           };
           if (first.value && second.value) await fill(difference, diffResult, async () => (await call('time', 'difference', first.value, { ...context, other: second.value, interval: diffUnit.value })).value);
-          if (base.value && amount.value !== '' && Number(amount.value) !== 0) await fill(addition, addResult, async () => { const date = await call('time', 'add', base.value, { ...context, amount: Number(sign.value + amount.value), interval: addUnit.value }); return (await call('time', 'timestamp', date, context)).formatted; });
+          if (base.value && amount.value !== '') await fill(addition, addResult, async () => { const date = await call('time', 'add', base.value, { ...context, amount: Number(sign.value + amount.value), interval: addUnit.value }); return (await call('time', 'timestamp', date, context)).formatted; });
           if (analyze.value) await fill(analysis, analysisResult, async () => (await call('time', 'analyze', analyze.value, { ...context, period: period.value })).description);
         });
       };
@@ -425,9 +427,11 @@ export function createToolViews(container, { request, permitted, message, create
     const schemaPanel = element('section', 'json-schema-panel');
     const name = input(current.fields.name.default), formats = catalog.find(item => item.id === 'serialize').fields;
     const names = { csv: 'CSV', xml: 'XML', yaml: 'YAML', toml: 'TOML', properties: 'Properties', phpArray: 'PHP Array', php: 'Php Serialize', jsonpath: 'JSONPath', jmespath: 'JMESPath', typescript: 'TypeScript', javascript: 'JavaScript', java: 'Java', csharp: 'C#', go: 'Go', python: 'Python', protobuf: 'Protocol Buffers', rust: 'Rust', swift: 'Swift', kotlin: 'Kotlin' };
-    const formatOrder = ['csv', 'xml', 'yaml', 'toml', 'properties', 'phpArray', 'php'];
-    const editorLanguage = format => ({ csv: 'plaintext', properties: 'ini', phpArray: 'php', php: 'plaintext' })[format] || format;
-    let feature = 'common', query = 'jsonpath', language = current.fields.language.default, from = 'csv', to = 'xml', schemaOpen = false, last = { operation: 'minify', options: {} };
+    const formatOrder = ['csv', 'xml', 'yaml', 'toml', 'properties', 'phpArray', 'php', 'phpSource', 'phpObject'];
+    names.phpSource = 'PHP 字面量'; names.phpObject = 'PHP 对象';
+    const editorLanguage = format => ({ csv: 'plaintext', properties: 'ini', phpArray: 'php', phpObject: 'php', phpSource: 'php', php: 'plaintext' })[format] || format;
+    let original = null;
+    let feature = 'common', query = 'jsonpath', language = current.fields.language.default, from = 'csv', to = 'xml', schemaOpen = false, last = { operation: 'format', options: {} };
     const objectDialog = element('dialog', 'json-object-dialog'), objectBody = element('div', 'json-object-body'), objectOptions = element('aside', 'app-panel'), objectTitle = element('h3'), pathOptions = label('JSONPath', expression);
     objectDialog.setAttribute('aria-label', '转实体类');
     objectOptions.append(objectTitle, label('类型名称', name)); objectBody.append(objectOptions); objectDialog.append(button('关闭', () => objectDialog.close()), objectBody);
@@ -435,7 +439,7 @@ export function createToolViews(container, { request, permitted, message, create
       : feature === 'object' ? { operation: 'toCode', options: { language, name: name.value } }
       : schemaOpen ? { operation: 'schema', options: { schema: schema.control.value } } : last;
     const run = (operation, operationOptions = {}) => {
-      if (!main.control.value.trim()) return;
+      if (!main.control.value.trim()) { main.control.focus(); message('请先输入内容'); return; }
       last = { operation, options: operationOptions };
       schedule(async call => {
         main.control.value = text(await call('json', operation, main.control.value, operationOptions));
@@ -453,7 +457,9 @@ export function createToolViews(container, { request, permitted, message, create
     };
     const convertSource = () => {
       revision++; clearTimeout(timer); message('');
-      if (feature !== 'from' || !source.control.value.trim()) return;
+      if (feature !== 'from') return;
+      if (!source.control.value.trim()) { if (original !== null) main.control.value = original; original = null; return; }
+      original ??= main.control.value; main.control.value = '';
       schedule(async call => { main.control.value = await call('serialize', 'convert', source.control.value, { from, to: 'json' }); });
     };
     const group = (title, items, choose) => {
@@ -462,6 +468,10 @@ export function createToolViews(container, { request, permitted, message, create
     };
     function render() {
       revision++; clearTimeout(timer); options.replaceChildren(); side.control.value = '';
+      if (feature !== 'from' && original !== null) {
+        if (!main.control.value) main.control.value = original;
+        original = null;
+      }
       pathOptions.remove(); side.panel.classList.toggle('json-path-panel', feature === 'path');
       editors.dataset.columns = feature === 'object' || feature === 'common' && !schemaOpen ? 'one' : 'two';
       source.panel.hidden = feature !== 'from';
@@ -470,14 +480,14 @@ export function createToolViews(container, { request, permitted, message, create
       const sideParent = feature === 'object' ? objectBody : schemaOpen ? schemaPanel : editors;
       if (side.panel.parentElement !== sideParent) sideParent.insertBefore(side.panel, sideParent === objectBody ? objectOptions : null);
       if (feature === 'common') {
-        options.append(button('压缩', () => run('minify')));
+        options.append(button('格式化', () => run('format')), button('压缩', () => run('minify')));
         group('转义', [['escape', '添加转义'], ['unescape', '移除转义']], value => run(value));
         group('Unicode', [['decode', 'Unicode转中文'], ['encode', '中文转Unicode']], value => run('unicode', { decodeUnicode: value === 'decode' }));
         group('键排序', [['asc', '升序'], ['desc', '降序']], value => run('sort', { descending: value === 'desc' }));
         group('键命名', [['kebab', 'kebab-case'], ['constant', 'SNAKE_CASE'], ['pascal', 'CamelCase'], ['camel', 'camelCase'], ['snake', 'snake_case']], value => run('rename', { naming: value }));
         const schemaButton = button('Schema', () => { schemaOpen = !schemaOpen; render(); }); schemaButton.setAttribute('aria-pressed', String(schemaOpen)); options.append(schemaButton);
       } else if (feature === 'path') {
-        pathOptions.querySelector('label').textContent = names[query]; expression.setAttribute('aria-label', names[query]);
+        pathOptions.querySelector('label').textContent = names[query]; expression.setAttribute('aria-label', names[query]); expression.placeholder = query === 'jsonpath' ? '$.items[*]' : 'items[*]';
         side.panel.prepend(pathOptions);
         for (const id of ['jsonpath', 'jmespath']) { const choice = button(names[id], () => { if (query === id) return; query = id; expression.value = expressions[id]; render(); }); choice.setAttribute('aria-pressed', String(query === id)); options.append(choice); }
       } else if (feature === 'object') {
@@ -499,13 +509,17 @@ export function createToolViews(container, { request, permitted, message, create
       objectTitle.textContent = language === 'php' ? 'PHP' : names[language];
       if (feature === 'from') convertSource(); else update();
     }
-    [main.control, schema.control, name].forEach(control => attachRefresh(control, update));
+    attachRefresh(main.control, () => { original = null; if (feature === 'from') source.control.value = ''; update(); });
+    [schema.control, name].forEach(control => attachRefresh(control, update));
     attachRefresh(source.control, convertSource); attachRefresh(expression, () => { expressions[query] = expression.value; update(); });
     navigation.append(tabs([['common', '常用'], ['path', 'Path'], ['object', '转实体类'], ['from', '来自于'], ['to', '转换成']], feature, value => { feature = value; schemaOpen = false; render(); }), button('JSON 修复', () => run('repair')));
     // Keep shared editors connected so tab changes do not reload their shadow styles.
     schemaPanel.append(schema.panel); editors.append(source.panel, main.panel, side.panel, schemaPanel);
     container.append(editors, navigation, options, objectDialog);
-    refresh = () => feature === 'from' ? convertSource() : update(); snapshot = () => feature === 'from' || feature === 'to' ? null : ({ ...currentTask(), input: main.control.value }); render();
+    refresh = () => feature === 'from' ? convertSource() : update();
+    snapshot = () => feature === 'from' || feature === 'to'
+      ? { toolId: 'serialize', operation: 'convert', input: feature === 'from' ? source.control.value : main.control.value, options: feature === 'from' ? { from, to: 'json' } : { from: 'json', to } }
+      : { ...currentTask(), input: main.control.value }; render();
     fillInput = value => { main.control.value = value; update(); };
   }
   function jwt() {
@@ -515,6 +529,7 @@ export function createToolViews(container, { request, permitted, message, create
     source.control.setAttribute('rows', '6'); result.control.setAttribute('rows', '12'); format.setAttribute('aria-label', '输出格式');
     source.panel.classList.add('editor-with-format'); result.panel.classList.add('editor-with-format');
     const update = () => { result.control.value = ''; result.control.setAttribute('language', format.value); if (!source.control.value) { clearControls([result.control]); return; } schedule(async call => {
+      if (!header.control.checked && !payload.control.checked) throw new Error('请选择 Header 或 Payload');
       const value = await call('jwt', 'decode', source.control.value); const displayed = {};
       if (header.control.checked) displayed.header = value.header; if (payload.control.checked) displayed.payload = value.payload;
       result.control.value = await call('serialize', 'convert', JSON.stringify(displayed), { from: 'json', to: format.value });
@@ -537,9 +552,7 @@ export function createToolViews(container, { request, permitted, message, create
     const update = () => {
       clearControls([...rows.values(), result.control]); result.control.setAttribute('language', format.value); if (!source.control.value) return;
       schedule(async call => {
-        let value;
-        try { value = await call('urlParse', 'parse', source.control.value); }
-        catch (error) { if (error !== stale) rows.get('origin').value = error.message; throw error; }
+        const value = await call('urlParse', 'parse', source.control.value);
         const query = await call('serialize', 'convert', JSON.stringify(value.query), { from: 'json', to: format.value });
         for (const [key, control] of rows) control.value = value[key]; result.control.value = query;
       });
@@ -600,7 +613,7 @@ export function createToolViews(container, { request, permitted, message, create
   function color() {
     const picker = input('#409eff', 'color'), alpha = input('1', 'range'), controls = element('div', 'color-picker'), rows = element('div'), values = new Map();
     alpha.min = 0; alpha.max = 1; alpha.step = .01; controls.append(label('颜色', picker), label('透明度', alpha)); container.classList.add('color-view'); container.append(controls, rows); let source = 'hex';
-    const update = () => { for (const [key, control] of values) if (key !== source) control.value = ''; if (!values.get(source).value) { revision++; return; } schedule(async call => {
+    const update = () => { for (const [key, control] of values) if (key !== source) control.value = ''; if (!values.get(source).value) { clearControls([]); return; } schedule(async call => {
       const result = await call('color', 'convert', values.get(source).value); for (const [key, control] of values) if (key !== source) control.value = result[key] || '';
       picker.value = result.hex.slice(0, 7); alpha.value = result.alpha;
     }); };
@@ -609,7 +622,7 @@ export function createToolViews(container, { request, permitted, message, create
       const copy = copyButton(control); copy.textContent = key.toUpperCase(); copy.title = '复制 ' + key.toUpperCase(); row.append(control, copy); rows.append(row);
       attachRefresh(control, () => { source = key; update(); });
     }
-    const updatePicker = () => { source = 'hex'; schedule(async call => {
+    const updatePicker = () => { source = 'hex'; for (const control of values.values()) control.value = ''; schedule(async call => {
       const value = await call('color', 'convert', picker.value, { alpha: alpha.value });
       for (const [key, control] of values) control.value = value[key] || '';
     }); };
@@ -664,7 +677,7 @@ export function createToolViews(container, { request, permitted, message, create
     replaceActions.append(button('替换', () => { run('transform', { transformation: 'replace', search: search.control.value, replacement: replacement.control.value, regular: regular.control.checked }); replace.close(); }), button('取消', () => replace.close())); replace.append(pair, hint, replaceActions);
     const statisticsRow = element('div', 'app-actions text-statistics'); statisticsRow.append(stats); source.panel.append(statisticsRow);
     container.append(source.panel, actions, replace, escaping, statisticsDialog);
-    refresh = () => schedule(statistics);
+    refresh = () => { stats.textContent = '字数统计'; statisticsTable.replaceChildren(); schedule(statistics); };
     attachRefresh(source.control, () => { last = { operation: 'statistics', input: source.control.value, options: {} }; refresh(); });
     snapshot = () => last; refresh();
     fillInput = value => { source.control.value = value; last = { operation: 'statistics', input: value, options: {} }; refresh(); };

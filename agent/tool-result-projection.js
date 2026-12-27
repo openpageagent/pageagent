@@ -16,6 +16,16 @@
     tool_call_deferred: true,
   });
   var IMAGE_URI = /^\/image-artifacts\/[A-Za-z0-9._~-]{1,240}$/;
+  var OFFLOADED_DETAILS_URI = '/current/offloaded';
+  var OFFLOADS_URI = '/current/offloads';
+  var OFFLOAD_POLICY = 'OPTIONS ' + OFFLOADED_DETAILS_URI;
+  var OFFLOAD_GUIDANCE = Object.freeze([
+    '自动卸载 v1：C=主请求扣除输出与安全预留后的输入容量，R=该结果前剩余，T=正常可见结果估算 token。同批按入窗顺序扣实际采用的内容。',
+    '先判大结果黑名单：T>R/10 卸载；否则 R/C>=60% 直返，低于 60% 时所有工具再判 T>R²/(6C)。严格大于，回执不省 token 则直返。详情和话题治理自身不递归卸载。',
+    '黑名单按方法和路由匹配，不代表授权。GET：/runs 列表/详情/report/debug-snapshot、应用运行；知识与技能多条目录/grep/正文/资源；流程（不含校验）、节点、流程组、脚本、计划、页面源、URL 触发器、助手的集合和实体；节点和内置工具目录；配置分区/备份、会话 events/search/export。',
+    'GET 还包括应用能力/依赖/源码/数据，插件定义/贡献/编写说明/源文件，浏览器标签/下载列表、分页页面观测、JavaScript 结果、CDP 命令结果，录制 events/search，MCP 调用记录/工具定义和连接日志/客户端/工具列表。',
+    '其他：返回上述完整实体和应用数据的写入，回显 input 的流程/脚本运行，CDP 命令及页面 JavaScript，本地 read/grep/bash/剪贴板读/窗口列表，批量或变长内置工具，插件动态能力与资源，客户端工具调用和 ARP 转发，目录/匹配和 MCP、应用、插件、流程、技能 OPTIONS，含当前对象或上游响应的错误。异步受理不等于已取到结果。',
+  ]);
 
   function hasOwn(value, key) { return !!(value && Object.prototype.hasOwnProperty.call(value, key)); }
   function isRecord(value) { return !!(value && typeof value === 'object' && !Array.isArray(value)); }
@@ -367,9 +377,268 @@
     }
     return [{ type: 'text', text: serialized }].concat(images);
   }
-  function projectEventContent(event, resourceCall) {
-    if (!event || !TERMINAL_TYPES[event.type]) return null;
-    return toolResultContent(projectTerminalEvent(event, resourceCall));
+  function visibleText(value) {
+    return value
+      .replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|$)/g, '[REDACTED]')
+      .replace(/\b(?:set-cookie|cookie|authorization)\s*:\s*[^\r\n]+/gi, '[REDACTED]')
+      .replace(/\b(?:Bearer|Basic)\s+[\w+./=~-]+|\bsk-[a-zA-Z0-9_-]{16,}/gi, '[REDACTED]')
+      .replace(/(["']?\b(?:api[-_]?key|authorization|cookie|password|passphrase|secret|(?:access[-_]?|refresh[-_]?)?token)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&]+)/gi, '$1[REDACTED]');
+  }
+  function visibleValue(value) {
+    if (typeof value === 'string') return visibleText(value);
+    if (Array.isArray(value)) return value.map(visibleValue);
+    if (!isRecord(value)) return value;
+    var kind = value.type || value.kind;
+    if (value.sensitive === true || value.hidden === true || /^(?:internal|hidden|private|redacted)$/.test(value.visibility)
+        || typeof kind === 'string' && /^(?:reasoning|thinking|thought|redacted_thinking|system|developer)$/i.test(kind)
+        || typeof value.role === 'string' && /^(?:system|developer)$/i.test(value.role)) return '[REDACTED]';
+    var output = Object.create(null);
+    Object.keys(value).forEach(function (key) {
+      var name = key.replace(/[-_]/g, '');
+      if (/^(?:proto|prototype|constructor|trace|rawMeta|providerReplay|providerRequest|providerResponse|rawRequest|rawResponse|requestSnapshot|promptMessages|promptState|systemPrompt|system|reasoning.*|thinking.*|chainOfThought|encryptedContent|payloadRef|payloadStorage)$/i.test(name)) return;
+      if (/^(?:credentials?|authorization|headers|headersText|cookies?|setCookie|password|passphrase|privateKey|secret(?:s|Key|AccessKey)?|clientSecret|apiKey|(?:access|refresh|session|bearer|auth)?token)$/i.test(name)) return;
+      if (key === 'modelContent' && Array.isArray(value[key])) {
+        output[key] = value[key].map(normalizeImagePart).filter(Boolean).map(visibleValue);
+        return;
+      }
+      output[key] = visibleValue(value[key]);
+    });
+    return output;
+  }
+  function businessResult(event) {
+    var payload = event.payload || {};
+    var descriptor = payload.modelProjection || {};
+    if (payload.result && payload.result.kind === 'recording-projection-ref') {
+      payload = Object.assign({}, payload, { result: payload.result.modelSnapshot });
+      event = Object.assign({}, event, { payload: payload });
+    }
+    if (descriptor.type === 'full') {
+      var content = descriptor.contentProjection || normalizedProjection(null, payload.result);
+      if (/^\/local\/connections\/[^/]+\/(?:environment|workspaces\/[^/]+\/disk)$/.test(payload.canonicalUri)) {
+        content = { type: 'field', field: 'description' };
+      }
+      var response = payload.result;
+      if (event.type === 'tool_execution_completed' && isArpResponse(response)) {
+        var envelope = { protocol: response.protocol, status: response.status };
+        if (response.primary) {
+          var data = projectArpResponse({ protocol: response.protocol, status: response.status, primary: response.primary },
+            Object.assign({}, content, { includeEtag: false, includeLinks: false, includeIncluded: false }));
+          envelope.primary = Object.assign({}, response.primary, { data: data });
+        }
+        if (response.receipt) envelope.receipt = successReceipt(response.receipt);
+        if (response.warnings) envelope.warnings = response.warnings;
+        return visibleValue(envelope);
+      }
+      payload = Object.assign({}, payload, { modelProjection: Object.assign({}, content, { includeEtag: true }) });
+      event = Object.assign({}, event, { payload: payload });
+    }
+    var value = projectTerminalEvent(event);
+    if (payload.name === 'OPTIONS' && event.type === 'tool_execution_completed') return value;
+    return visibleValue(value);
+  }
+  function detailUri(sequence, role) { return OFFLOADED_DETAILS_URI + '?sequence=' + sequence + '&role=' + role; }
+  function detailTargetAllowed(uri) {
+    return !!uri && uri !== OFFLOADED_DETAILS_URI && uri !== OFFLOADS_URI && uri !== '/config/backup'
+      && !/^\/(?:conversations|image-artifacts)(?:\/|$)/.test(uri);
+  }
+  function largeResultGroup(event, call) {
+    var payload = event.payload || {};
+    var method = payload.name || call.name;
+    var route = payload.routeTemplate || payload.canonicalUri || '';
+    var result = payload.result || {};
+    var primary = result.primary || {};
+    var data = primary.data || {};
+    if (payload.current || payload.details && payload.details.response) return 'error_snapshot';
+    if (payload.modelProjection && payload.modelProjection.pluginResource || /^\/plugin-[^/]+\/capabilities\/[^/]+$/.test(route)) return 'plugin';
+    if (method === 'OPTIONS') {
+      return result.capabilities && (result.capabilities.layer !== 'resource' || /^\/(?:mcp-servers|apps|plugins|flows|skills)(?:\/|$)/.test(route)) ? 'contracts' : '';
+    }
+    if (method === 'GET') {
+      if (/^\/(?:runs(?:\/[^/]+(?:\/(?:report|debug-snapshot))?)?|apps\/[^/]+\/runs\/[^/]+)$/.test(route)) return 'runs';
+      if (/^\/browser\/(?:tabs|downloads|cdp-sessions\/[^/]+\/commands\/[^/]+)$/.test(route)
+          || /^\/page\/(?:current|element|media)$/.test(route) && (data.hasMore || data.truncated)
+          || /^\/page\/interactions\/[^/]+$/.test(route) && primary.type === 'JavaScriptExecution') return 'browser';
+      if (/^\/recordings\/[^/]+$/.test(route)) {
+        var query = new URLSearchParams(text(payload.requestTarget).split('?')[1]);
+        if (/^(?:events|search)$/.test(query.get('view'))) return 'recording';
+      }
+      if (/^\/(?:config\/(?:\{section\}|backup)|conversations\/[^/]+\/(?:events|search|export))$/.test(route)) return 'snapshot';
+      if (/^\/(?:node-types(?:\/[^/]+)?|utilities|plugins\/(?:contributions|authoring))$/.test(route)) return 'catalog';
+      if (/^\/apps\/(?:capabilities|dependency|[^/]+\/(?:published|draft)(?:\/[^/]+|\/files\/[^/]+)?)$/.test(route) && !(data.field === 'files' && !data.fileName)
+          || /^\/plugins\/[^/]+(?:\/files\/[^/]+)?$/.test(route)) return 'source';
+      if (/^\/(?:mcp-calls(?:\/[^/]+)?|mcp-servers\/[^/]+\/tools(?:\/[^/]+)?|connections\/[^/]+\/(?:logs|clients(?:\/[^/]+\/tools)?))$/.test(route)) return 'remote';
+      if (route === '/knowledge' && (data.mode === 'grep' || data.matches && data.matches.length > 1)
+          || (route === '/knowledge' || route === '/skills') && data.items && data.items.length > 1
+          || /^\/skills\/[^/]+\/(?:instructions|resources(?:\/[^/]+)?)$/.test(route)) return 'documents';
+    }
+    if (method === 'POST') {
+      if (/^\/(?:flows|scripts)\/[^/]+\/runs$/.test(route) && hasOwn(data, 'input')) return 'runs';
+      if (route === '/page/javascript-executions' || /^\/browser\/cdp-sessions\/[^/]+\/commands$/.test(route)) return 'browser';
+      if (/^\/connections\/[^/]+\/clients\/[^/]+\/(?:arp|tools\/[^/]+\/calls)$/.test(route)) return 'remote';
+      var body = call.arguments && call.arguments.body || {};
+      if (/^\/local\/connections\/[^/]+\/workspaces\/[^/]+\/(?:read|grep|bash)$/.test(route)
+          || /^\/local\/connections\/[^/]+\/desktop\/clipboard$/.test(route) && body.action === 'read'
+          || /^\/local\/connections\/[^/]+\/desktop\/window$/.test(route) && body.action === 'list') return 'local';
+      if (/^\/utilities\/[^/]+\/[^/]+$/.test(route) && (body.options && (body.options.multiple || body.options.count > 1)
+          || /^\/utilities\/(?:json|code|serialize|diffs|regex|text|string-inspect|variable-conversion|random-string|lorem-ipsum|markdown|ascii|time)\//.test(route)
+          || /\/(?:encode|decode|convert|escape|unescape|encrypt|decrypt)$/.test(route))) return 'utility';
+    }
+    if (/^(?:GET|POST|PUT|PATCH)$/.test(method)) {
+      if (/^\/(?:flows|flow-groups|scripts|schedules|pages|url-triggers|assistants)(?:\/[^/]+)?$/.test(route) && primary.type !== 'FlowValidation'
+          || /^\/flows\/[^/]+\/nodes(?:\/[^/]+)?$/.test(route)) return 'entity';
+      if (/^\/(?:knowledge|skills)\/[^/]+$/.test(route) || method === 'POST' && /^\/(?:knowledge|skills)$/.test(route)) return 'documents';
+      if (/^\/apps\/[^/]+\/data\/[^/]+$/.test(route)) return 'app_data';
+    }
+    return '';
+  }
+  function smallFacts(value, keys, limit) {
+    var facts = {};
+    if (!isRecord(value)) return facts;
+    keys.forEach(function (key) {
+      var item = value[key];
+      if (typeof item !== 'boolean' && typeof item !== 'number' && typeof item !== 'string') return;
+      var size = JSON.stringify(item).length;
+      if (size > 512 || size > limit) return;
+      facts[key] = item;
+      limit -= size;
+    });
+    return facts;
+  }
+  function resultReceipt(event, value, size, selected, minimal) {
+    var payload = event.payload || {};
+    var response = isArpResponse(payload.result) ? payload.result : {};
+    var primary = response.primary || {};
+    var receipt = visibleValue(payload.receipt || response.receipt || {});
+    var full = value && value.protocol === 'arp/1' && value.primary && payload.modelProjection && payload.modelProjection.type === 'full';
+    var wrapped = isRecord(value) && hasOwn(value, 'result') && ['etag', 'accepted', 'warnings', 'receipt', 'links'].some(function (key) { return hasOwn(value, key); });
+    var data = full ? value.primary.data : wrapped ? value.result : value;
+    var output = {
+      ok: event.type === 'tool_execution_completed',
+      performed: payload.performed || receipt.performed || 'unknown',
+      detail: { method: 'GET', uri: detailUri(event.sequence, 'tool'), chars: size, dataPath: full ? '/primary/data' : wrapped ? '/result' : '' },
+      note: 'performed 仅表示副作用，accepted 仅表示受理。不可为取数重跑或重查原对象。',
+    };
+    if (!detailTargetAllowed(payload.canonicalUri) || payload.modelProjection && payload.modelProjection.detailUnavailable
+        || payload.errorCode === 'FORBIDDEN' || payload.errorCode === 'CAPABILITY_UNAVAILABLE' || payload.hidden || payload.sensitive) {
+      output.detail = { available: false, reason: 'restricted_resource' };
+    } else output.detail.scope = '已卸载的对话详情，按当前权限只读原执行快照';
+    if (payload.name === 'GET' || payload.name === 'OPTIONS') output.readOnly = true;
+    if (response.status) output.statusCode = response.status.code;
+    if (output.statusCode === 202) output.accepted = true;
+    Object.assign(output, smallFacts(primary, ['etag', 'type'], 640));
+    output.receipt = smallFacts(receipt, ['state', 'performed', 'operationUri', 'retryAfterMs', 'verificationStatus'], 1024);
+    if (output.performed === 'unknown') Object.assign(output.receipt, smallFacts(receipt, ['idempotencyKey'], 300));
+    if (value && value.error) output.error = smallFacts(value.error, selected || minimal ? ['code', 'retryable'] : ['code', 'retryable', 'message'], 600);
+    if (value && value.detail && value.detail.current) Object.assign(output, smallFacts(value.detail.current, ['etag'], 512));
+    if (selected || minimal) {
+      if (minimal) output.facts = smallFacts(data, ['id', 'runId', 'status', 'state', 'revision', 'version', 'saved', 'exitCode'], 512);
+      var selectedWarnings = value && value.warnings || data && data.warnings;
+      if (Array.isArray(selectedWarnings) && selectedWarnings.length) output.warningCount = selectedWarnings.length;
+      return output;
+    }
+    var warnings = value && value.warnings || data && data.warnings;
+    if (Array.isArray(warnings) && warnings.length) {
+      output.warningCount = warnings.length;
+      if (JSON.stringify(warnings).length <= 768) output.warnings = warnings;
+      else output.warningCodes = warnings.map(function (warning) { return warning && warning.code; })
+        .filter(function (code) { return typeof code === 'string' && /^[\w.-]{1,64}$/.test(code); }).slice(0, 8);
+    }
+    var keys = ['id', 'runId', 'flowId', 'nodeId', 'appId', 'actionId', 'sessionId', 'tabId', 'version', 'revision', 'status', 'state', 'ok', 'performed', 'saved', 'exitCode', 'total', 'hasMore', 'nextCursor', 'nextStart', 'nextLine', 'nextColumn'];
+    output.facts = smallFacts(data, keys, 1600);
+    if (isRecord(data)) {
+      output.fields = Object.keys(data).filter(function (key) { return /^[\w.-]{1,64}$/.test(key); }).slice(0, 12);
+      if (isRecord(data.execution)) output.execution = smallFacts(data.execution, ['outcome', 'exitCode', 'termination', 'signal'], 384);
+      if (isRecord(data.verification)) output.verification = smallFacts(data.verification, ['status', 'performed', 'conditionMet'], 192);
+    }
+    var items = Array.isArray(data) ? data : data && data.items;
+    if (Array.isArray(items)) {
+      output.returned = items.length;
+      output.items = [];
+      var remaining = 2400;
+      for (var index = 0; index < items.length && index < 30; index++) {
+        var item = smallFacts(items[index], ['runId', 'id', 'status', 'name', 'label', 'startedAt'], 320);
+        if (!Object.keys(item).length) break;
+        remaining -= JSON.stringify(item).length + 1;
+        if (remaining < 0) break;
+        output.items.push(item);
+      }
+      if (!output.items.length) delete output.items;
+    }
+    return output;
+  }
+  function automaticReceipt(event, value, decision) {
+    var output = resultReceipt(event, value, decision.legacyChars, false, decision.minimal);
+    if (decision.auto) output.auto = smallFacts(decision.auto,
+      ['reason', 'rule', 'version', 'inputLimit', 'remainingBefore', 'estimatedTokens', 'thresholdTokens', 'group', 'policy'], 1024);
+    var images = modelImages(value);
+    if (images.length) output.modelContent = images.map(function (image) {
+      return Object.assign({ type: 'image', artifactUri: image.artifactUri }, smallFacts(image, ['detail', 'mimeType', 'width', 'height'], 100));
+    });
+    return toolResultContent(output);
+  }
+  function automaticOffload(event, source, content, capacity, remaining, estimate, canQuery) {
+    var group = largeResultGroup(event, source.resourceCall);
+    var ample = 5 * remaining >= 3 * capacity;
+    if (ample && !group) return null;
+    var tokens = estimate(content);
+    var priority = !!group && 10 * tokens > remaining;
+    if (!priority && (ample || 6 * capacity * tokens <= remaining * remaining)) return null;
+    var decision = {
+      sequence: event.sequence,
+      auto: {
+        reason: priority ? '大结果黑名单超出剩余空间的 10%' : '剩余空间不足 60%，结果超过动态阈值',
+        rule: priority ? 'priority_10pct' : 'dynamic', version: 1,
+        inputLimit: capacity, remainingBefore: remaining, estimatedTokens: tokens,
+        thresholdTokens: priority ? remaining / 10 : remaining * remaining / (6 * capacity),
+      },
+    };
+    if (group) decision.auto.group = group;
+    if (canQuery) decision.auto.policy = OFFLOAD_POLICY;
+    var value = source.content;
+    if (Array.isArray(value) && value[0] && value[0].type === 'text' && imageParts(value).length) value = businessResult(event);
+    var receipt = automaticReceipt(event, value, decision);
+    if (estimate(receipt) >= tokens) {
+      decision.minimal = true;
+      receipt = automaticReceipt(event, value, decision);
+      if (estimate(receipt) >= tokens) return null;
+    }
+    return { content: receipt, decision: decision };
+  }
+  function projectGovernanceCall(call) {
+    if (!call || call.name !== 'POST' || !call.arguments || call.arguments.uri !== OFFLOADS_URI) return call;
+    var input = call.arguments.body;
+    if (!input || !hasOwn(input, 'summary')) return call;
+    var result = clone(call);
+    delete result.arguments.body.summary;
+    return result;
+  }
+  function projectEventContent(event, resourceCall, offloaded) {
+    if (!event || !hasOwn(TERMINAL_TYPES, event.type)) return null;
+    if (!Number.isSafeInteger(event.sequence) || event.sequence < 1) return toolResultContent(projectTerminalEvent(event, resourceCall));
+    var payload = event.payload || {};
+    var primary = payload.result && payload.result.primary;
+    if (payload.canonicalUri === OFFLOADED_DETAILS_URI && primary && primary.type === 'OffloadedConversationDetailsPage'
+        || payload.canonicalUri === OFFLOADS_URI && primary && primary.type === 'ConversationOffloadCandidates') return clone(primary.data);
+    if (payload.canonicalUri === OFFLOADS_URI && primary && primary.type === 'ConversationOffloadReceipt') {
+      var receipt = clone(primary.data);
+      if (Array.isArray(receipt.records)) receipt.records.forEach(function (record) {
+        var match = record && record.detail && /[?&]role=(user|assistant|tool|summary)$/.exec(record.detail.uri);
+        if (match) record.detail.uri = detailUri(record.sequence, match[1]);
+      });
+      if (receipt.summary) {
+        receipt.summarySequence = event.sequence;
+        delete receipt.summary;
+      }
+      return receipt;
+    }
+    var value = businessResult(event);
+    if (offloaded && offloaded.selected.has(event.sequence)) {
+      return resultReceipt(event, value, JSON.stringify(value === undefined ? null : value).length, true);
+    }
+    var decision = offloaded && offloaded.decisions && offloaded.decisions.get(event.sequence);
+    if (!decision) return toolResultContent(value);
+    offloaded.automatic.add(event.sequence);
+    return automaticReceipt(event, value, decision);
   }
   function contentText(value) {
     if (typeof value === 'string') return value;
@@ -392,6 +661,16 @@
     projectArpResponse: projectArpResponse,
     projectTerminalEvent: projectTerminalEvent,
     projectEventContent: projectEventContent,
+    automaticOffload: automaticOffload,
+    OFFLOAD_GUIDANCE: OFFLOAD_GUIDANCE,
+    projectGovernanceCall: projectGovernanceCall,
+    OFFLOADED_DETAILS_URI: OFFLOADED_DETAILS_URI,
+    OFFLOADS_URI: OFFLOADS_URI,
+    detailTargetAllowed: detailTargetAllowed,
+    detailUri: detailUri,
+    businessResult: businessResult,
+    visibleText: visibleText,
+    visibleValue: visibleValue,
     toolResultContent: toolResultContent,
     contentText: contentText,
     imageParts: imageParts,

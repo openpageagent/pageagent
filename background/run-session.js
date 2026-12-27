@@ -27,6 +27,10 @@
     return copyOwnData(flow && flow.mailNotification);
   }
 
+  function formatUtc8(timestamp) {
+    return new Date(timestamp + 8 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+  }
+
   function copyOwnData(value, seen) {
     if (value === null || value === undefined) return value;
     if (typeof value !== 'object') return value;
@@ -413,6 +417,8 @@
     try {
       var notification = reportEntry ? reportEntry.mailNotification : configuredMailNotification(this.flowId, this._deps);
       if (!notification || (status === 'success' ? notification.onSuccess !== true : notification.onFailure !== true)) return null;
+      var startedAt = this.startedAt;
+      var endedAt = this.endedAt;
       if (!(await this._deps.mailClient.load()).enabled) return null;
       if (reportEntry && reportEntry.notificationStarted) return null;
       if (reportEntry) reportEntry.notificationStarted = true;
@@ -430,16 +436,20 @@
           trigger: this.trigger,
           status: status,
           statusLabel: resultLabel,
-          startedAt: this.startedAt ? new Date(this.startedAt).toISOString() : '尚未开始',
-          endedAt: new Date(this.endedAt).toISOString(),
+          startedAt: startedAt ? new Date(startedAt).toISOString() : '尚未开始',
+          endedAt: new Date(endedAt).toISOString(),
           error: status === 'failed' ? String(this.error || failure && failure.error || '请查看运行报告').slice(0, 10000) : '',
+        },
+        notificationUtc8: {
+          startedAt: startedAt ? formatUtc8(startedAt) : '尚未开始',
+          endedAt: formatUtc8(endedAt),
         },
       });
       var result = await this._deps.mailClient.send({
         to: notification.to,
         subject: globalThis.Template.interpolate(notification.subject, templateContext),
         body: globalThis.Template.interpolate(notification.body, templateContext),
-      }, { context: Object.assign({ actorId: 'flow:' + this.runId, runId: this.runId }, this.localCallerContext || {}) });
+      }, { context: Object.assign({ actorId: 'flow:' + this.runId, runId: this.runId }, this.nodeCallerContext()) });
       return this.addLog('流程' + resultLabel + '通知：SMTP 已接受邮件（' + result.acceptedCount + ' 个收件地址）', { scope: 'run' });
     } catch (error) {
       return this.addLog('流程结束邮件通知发送失败: ' + this._deps.loggingStatus.getErrorMessage(error), { level: 'warn', scope: 'run' });
@@ -583,6 +593,16 @@
     };
   };
 
+  RunSession.prototype.nodeCallerContext = function () {
+    var caller = this.localCallerContext;
+    if (this.appAuthorization || caller && (caller.nativeFlowLauncher !== true || caller.sourceConnectionId
+        || caller.appAuthorization || caller.appResourceSession)) return caller;
+    return {
+      actorId: 'flow:' + this.runId, runId: this.runId, parentRequest: caller && caller.parentRequest,
+      nativeFlow: true, permissionScope: ['local.execute', 'plugins.read', 'plugins.execute'],
+    };
+  };
+
   RunSession.prototype.captureLocalTargets = async function () {
     var nodes = this.appNodes || this._deps.flowEngine.getOrderedNodes(this.flowId);
     for (var node of nodes) {
@@ -593,7 +613,7 @@
       if (Object.values(target).some(function (value) { return typeof value === 'string' && value.includes('{{'); })) continue;
       var key = JSON.stringify(target), previous = this.localTargetSnapshots.get(key);
       var resolved = await this._deps.resolveLocalTarget(needsDirectory ? 'disk' : 'environment', target,
-        Object.assign({ permissionScope: ['local.execute'] }, this.localCallerContext || {}), previous);
+        Object.assign({ permissionScope: ['local.execute'] }, this.nodeCallerContext() || {}), previous);
       if (!previous) this.localTargetSnapshots.set(key, resolved.snapshot);
     }
   };

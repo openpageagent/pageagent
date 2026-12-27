@@ -4536,6 +4536,7 @@
       canonicalType: event.canonicalType || '',
       generationId: event.generationId || '',
       modelRequestId: event.modelRequestId || '',
+      requestMetrics: event.requestMetrics,
       toolCallId: event.toolCallId || '',
       interactionId: event.interactionId || '',
       phase: event.phase || '',
@@ -4619,7 +4620,11 @@
       topic.phase = topic.status;
       topic.active = !terminalStatus && !!(active && activeStates.indexOf(active.state) !== -1);
       if (topic.active) incrementalConversationTopicById[topicId] = true;
-      var projectedPage = conversationListView.projectPage(parts[1] || {});
+      topic.requestSnapshot = {
+        lastSequence: metadata.lastSequence,
+        activeGeneration: active && { generationId: active.generationId, counters: active.counters },
+      };
+      var projectedPage = conversationListView.projectPage(parts[1] || {}, topic.requestSnapshot);
       topic.events = (projectedPage.projectedEvents || []).map(projectListEventForOptions).filter(Boolean);
       topic.pendingSteeringMessages = projectedPage.pendingSteeringMessages || [];
       topic.eventCursor = parts[1] && parts[1].cursors || null;
@@ -5183,13 +5188,6 @@
     var policy = normalizeResourcePolicy(assistant.resourcePolicy);
     var catalog = resourcePolicyCatalog();
     var mode = assistantModeValue(assistant);
-    var permissionLabels = {
-      'page.javascript': '执行页面 JavaScript',
-      'browser.windows.write': '创建、修改和关闭浏览器窗口',
-      'browser.downloads.read': '读取浏览器下载记录',
-      'browser.downloads.write': '发起浏览器下载',
-      'browser.debugger': '使用浏览器调试器',
-    };
     function renderPermissionRoot(root) {
       var supportedMethods = root.supportedMethods;
       var methods = (catalog.methods || []).filter(function (method) {
@@ -5198,7 +5196,7 @@
       var coreMethods = catalog.coreRootMethods && catalog.coreRootMethods[root.uri] || [];
       return '<details class="conversation-permission-group">'
         + '<summary>'
-        + '<b>' + esc(root.uri) + ' · ' + esc(root.label || '') + '</b>'
+        + '<b>' + esc(root.label) + '</b>'
         + '<em>' + esc(methods.length) + ' 个方法</em>'
         + '</summary>'
         + '<div class="conversation-permission-actions">'
@@ -5213,14 +5211,14 @@
           return '<label class="conversation-permission-item switch-label">'
             + '<input type="checkbox" data-resource-permission-prefix="' + esc(prefix) + '" data-resource-root="' + esc(root.uri) + '" data-resource-method="' + esc(method.name) + '"'
             + (resourceMethodEnabled(policy, root.uri, method.name) ? ' checked' : '') + (alwaysAvailable || coreRequired ? ' disabled' : '') + '>'
-            + '<span class="switch-slider"></span><span class="switch-text"><b>' + esc(method.name) + ' · ' + esc(method.label || '') + '</b></span>'
+            + '<span class="switch-slider"></span><span class="switch-text"><b>' + esc(root.methodLabels && root.methodLabels[method.name] || method.label) + '</b></span>'
             + '</label>';
         }).join('')
         + root.additionalPermissions.map(function (permission) {
           return '<label class="conversation-permission-item switch-label">'
             + '<input type="checkbox" data-resource-permission-prefix="' + esc(prefix) + '" data-resource-root="' + esc(root.uri) + '" data-resource-permission="' + esc(permission) + '"'
             + (policy.permissions.indexOf(permission) !== -1 ? ' checked' : '') + '>'
-            + '<span class="switch-slider"></span><span class="switch-text"><b>' + esc(permissionLabels[permission] || permission) + '</b></span>'
+            + '<span class="switch-slider"></span><span class="switch-text"><b>' + esc(globalThis.ConversationProfileSchema.permissionLabel(permission)) + '</b></span>'
             + '</label>';
         }).join('')
         + '</div>'
@@ -5251,17 +5249,17 @@
     }
     return '<div class="conversation-mode-permissions">'
       + '<details class="reference-panel drawer-guide"><summary>模式和权限说明</summary><div class="drawer-guide-content">'
-      + '<p><b>授权范围：</b>必需方法不可关闭，额外能力由独立开关控制。OPTIONS 只返回已授权能力；资源没有可用权限时会被拒绝。</p>'
+      + '<p><b>授权范围：</b>必需方法不可关闭，额外能力由独立开关控制。只能查询已授权的能力。</p>'
       + '<p><b>批量调整：</b>「全部允许」开启当前资源所有方法和额外能力，「保留必需权限」关闭可选授权；底部保存后生效。</p>'
       + '<dl>' + (catalog.methods || []).map(function (method) {
-        return '<dt>' + esc(method.name + ' · ' + method.label) + '</dt><dd>' + esc(method.description || '') + '</dd>';
+        return '<dt>' + esc(method.label) + '</dt><dd>' + esc(method.description || '') + '</dd>';
       }).join('') + '</dl>'
       + '<dl>' + (catalog.roots || []).map(function (root) {
         var descriptions = root.methodDescriptions || {};
         var overrides = (catalog.methods || []).filter(function (method) { return descriptions[method.name]; });
-        return '<dt>' + esc(root.uri + ' · ' + root.label) + '</dt><dd>' + esc(root.description || '')
+        return '<dt>' + esc(root.label) + '</dt><dd>' + esc(root.description || '')
           + (overrides.length ? '<ul>' + overrides.map(function (method) {
-            return '<li><b>' + esc(method.name) + '：</b>' + esc(descriptions[method.name]) + '</li>';
+            return '<li><b>' + esc(method.label) + '：</b>' + esc(descriptions[method.name]) + '</li>';
           }).join('') + '</ul>' : '') + '</dd>';
       }).join('') + '</dl>'
       + '</div></details><section class="drawer-section">'
@@ -7486,7 +7484,7 @@
         var projectedPage = conversationListView.projectPage({
           events: mergedRaw,
           streamBuffers: page && page.streamBuffers || [],
-        });
+        }, current.requestSnapshot);
         current.events = (projectedPage.projectedEvents || []).map(projectListEventForOptions).filter(Boolean);
         current.eventCursor = {
           beforeSequence: mergedRaw.length ? Number(mergedRaw[0].sequence) || null : null,

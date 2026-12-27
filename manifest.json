@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "116",
   "name": "Page Agent",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Page Agent 从对话到可复用的产出",
   "permissions": [
     "sidePanel",
@@ -56,6 +56,12 @@
         "default": "Alt+Shift+S"
       },
       "description": "打开配置项"
+    },
+    "open-conversation": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "打开页面对话"
     }
   },
   "content_scripts": [

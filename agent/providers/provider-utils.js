@@ -275,9 +275,88 @@
       outputTokens: 0,
       totalTokens: 0,
       cacheReadTokens: 0,
+      cacheReadKnown: false,
       cacheWriteTokens: 0,
       reasoningTokens: 0,
     };
+  }
+
+  function tokenCount(value) {
+    if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+
+  function openAIUsage(raw, protocol, previous) {
+    raw = raw || {};
+    previous = previous || emptyUsage();
+    var chat = protocol === 'chat_completions';
+    var inputDetails = (chat ? raw.prompt_tokens_details : raw.input_tokens_details) || {};
+    var outputDetails = (chat ? raw.completion_tokens_details : raw.output_tokens_details) || {};
+    var cached = tokenCount(inputDetails.cached_tokens) ?? tokenCount(raw.prompt_cache_hit_tokens);
+    var read = cached ?? previous.cacheReadTokens;
+    var write = tokenCount(inputDetails.cache_write_tokens) ?? previous.cacheWriteTokens;
+    var misses = tokenCount(raw.prompt_cache_miss_tokens);
+    var prompt = tokenCount(chat ? raw.prompt_tokens : raw.input_tokens)
+      ?? (misses !== undefined ? misses + read + write : previous.inputTokens + previous.cacheReadTokens + previous.cacheWriteTokens);
+    var output = tokenCount(chat ? raw.completion_tokens : raw.output_tokens) ?? previous.outputTokens;
+    return {
+      inputTokens: Math.max(0, prompt - read - write),
+      outputTokens: output,
+      totalTokens: tokenCount(raw.total_tokens) ?? prompt + output,
+      cacheReadTokens: read,
+      cacheReadKnown: cached !== undefined || previous.cacheReadKnown === true,
+      cacheWriteTokens: write,
+      reasoningTokens: tokenCount(outputDetails.reasoning_tokens) ?? previous.reasoningTokens,
+    };
+  }
+
+  function observeSummary(input, protocol, response) {
+    var diagnostic = input.summaryDiagnostics;
+    if (!diagnostic || !response) return;
+    diagnostic.received = true;
+    if (response.id) diagnostic.responseId = response.id;
+    if (response.model) diagnostic.responseModel = response.model;
+    if (response.status) diagnostic.responseStatus = response.status;
+    if (response.error) {
+      diagnostic.providerError = true;
+      diagnostic.providerCode = response.error.code || response.error.type;
+      var detail = [response.error.param, diagnostic.providerCode, typeof response.error === 'string' ? response.error : response.error.message].join(' ');
+      if (diagnostic.format === 'json_schema' && (!diagnostic.httpStatus || diagnostic.httpStatus < 400 || [400, 422].includes(diagnostic.httpStatus))
+          && (response.error.param === 'text' || /text[. _-]?format|response_format|json_schema|structured outputs?|(?:parameter|field)[: ]+['"`]text['"`]/i.test(detail))
+          && /unsupported|not (?:supported|allowed|permitted)|does not support|unknown[_ ](?:parameter|variant|field)|unrecognized|extra_forbidden|不支持|未知参数/i.test(detail)) {
+        diagnostic.formatRejected = true;
+      }
+    }
+    var details = response.incomplete_details;
+    if (details) diagnostic.incompleteReason = details.reason || details.code;
+    var raw = response.usage;
+    if (!raw) return;
+    var usage = diagnostic.usage || (diagnostic.usage = {});
+    function put(key, value) {
+      var count = tokenCount(value);
+      if (count !== undefined) usage[key] = count;
+    }
+    put('totalTokens', raw.total_tokens);
+    if (protocol === 'anthropic') {
+      put('inputTokens', raw.input_tokens);
+      put('outputTokens', raw.output_tokens);
+      put('cacheReadTokens', raw.cache_read_input_tokens);
+      put('cacheWriteTokens', raw.cache_creation_input_tokens);
+      put('reasoningTokens', raw.output_tokens_details && raw.output_tokens_details.thinking_tokens);
+      return;
+    }
+    var chat = protocol === 'chat_completions';
+    var inputDetails = (chat ? raw.prompt_tokens_details : raw.input_tokens_details) || {};
+    var outputDetails = (chat ? raw.completion_tokens_details : raw.output_tokens_details) || {};
+    put('promptTokens', chat ? raw.prompt_tokens : raw.input_tokens);
+    put('outputTokens', chat ? raw.completion_tokens : raw.output_tokens);
+    put('reasoningTokens', outputDetails.reasoning_tokens);
+    put('cacheReadTokens', tokenCount(inputDetails.cached_tokens) ?? raw.prompt_cache_hit_tokens);
+    put('cacheWriteTokens', inputDetails.cache_write_tokens);
+    if (tokenCount(raw.prompt_cache_miss_tokens) !== undefined) put('inputTokens', raw.prompt_cache_miss_tokens);
+    else if (usage.promptTokens !== undefined && usage.cacheReadTokens !== undefined) {
+      put('inputTokens', usage.promptTokens - usage.cacheReadTokens - (usage.cacheWriteTokens || 0));
+    }
   }
 
   return Object.freeze({
@@ -302,5 +381,8 @@
     retryDelayMs: retryDelayMs,
     normalizeError: normalizeError,
     emptyUsage: emptyUsage,
+    tokenCount: tokenCount,
+    openAIUsage: openAIUsage,
+    observeSummary: observeSummary,
   });
 });

@@ -3,6 +3,7 @@
   'use strict';
   var C = root.AppContract;
   var RESOURCE_SECTIONS = ['pages', 'scripts', 'flows', 'flowGroups'];
+  var BUILTIN_PERMISSION_VERSION = 2;
   function builtinSourceFiles(item) {
     var files = item.sourceFiles;
     if (files === undefined) return {};
@@ -29,9 +30,30 @@
           || new Set(value.resources).size !== value.resources.length)) throw new Error('内置应用 defaultPermissions 必须声明 enabled，resources 为 system 或不重复的模块权限数组');
     return { enabled: value.enabled, generationScope: item.generationScope.slice(), resources: value.resources === 'system' ? 'system' : value.resources.slice() };
   }
-  function builtinIsCurrent(meta, item, hash) {
-    return !!(meta && meta.__builtin && meta.__builtinHash === hash
-      && (item.defaultPermissions === undefined || meta.__builtinPermissionsInitialized === true));
+  function builtinPermissions(defaults, current, old) {
+    var previous = current && current.__builtinDefaultPermissions;
+    var initialized = current?.__builtinPermissionsInitialized === BUILTIN_PERMISSION_VERSION;
+    var edited = Number.isSafeInteger(old?.generation) && old.generation !== (old.channelGeneration || 1);
+    var oldResources = old?.resources || [];
+    var previousScope = previous?.generationScope || current?.slots?.published?.capabilities;
+    var previousResources = previous?.resources === 'system' ? root.SystemRuntimePermissions.permissions : previous?.resources;
+    var initializedWithoutResources = current?.__builtinPermissionsInitialized === true && previous?.enabled === true
+      && previousResources?.length === 0 && old?.generation > 1;
+    var placeholder = !initialized && !initializedWithoutResources && !edited && old?.enabled !== true && !oldResources.length;
+    var scopeApplied = !placeholder || old?.generationScope?.length;
+    var resourcesApplied = initialized || edited || previousResources?.some(function (name) { return oldResources.includes(name); });
+    var legacyPluginDenied = !initialized && (old?.builtinPlugins === false || old?.builtinTools === false)
+      && (oldResources.includes('plugins.execute') || old?.enabled === true && ['utilities.read', 'utilities.execute', 'plugins.read'].every(function (name) { return oldResources.includes(name); }));
+    return {
+      enabled: defaults.enabled && !(old?.enabled === false && previous?.enabled !== false && !placeholder),
+      generationScope: defaults.generationScope.filter(function (name) {
+        return !Array.isArray(old?.generationScope) || old.generationScope.includes(name) || !scopeApplied || !previousScope?.includes(name);
+      }),
+      resources: defaults.resources.filter(function (name) {
+        if (name === 'plugins.execute' && legacyPluginDenied) return false;
+        return !Array.isArray(old?.resources) || oldResources.includes(name) || !resourcesApplied || !previousResources?.includes(name);
+      }),
+    };
   }
   function validateItem(item, scope) {
     C.id(item.appId);
@@ -120,7 +142,7 @@
     validateItem(item, scope);
     // Only the packaged built-in loader may grant declared defaults. A regular import cannot.
     var defaults = builtin ? builtinDefaultPermissions(item) : null;
-    var defaultResources = defaults && (defaults.resources === 'system' ? root.SystemRuntimePermissions.permissions : defaults.resources);
+    if (defaults?.resources === 'system') defaults.resources = root.SystemRuntimePermissions.permissions.slice();
     Object.values(item.slots).forEach(function (code) { C.validateExecutionDependencies(code); });
     var records = {}, slots = {}, bytes = 0, dataBytes = 0, assetBytesBySlot = { draft: 0, published: 0 };
     Object.keys(item.slots).forEach(function (slot) {
@@ -137,29 +159,26 @@
     return store.tx(['app_meta', 'app_code', 'app_permissions', 'app_data', 'app_assets'], 'readwrite', function (t) {
       t.get('app_meta', item.appId, function (current) {
         if (builtin) {
-          if (current && !current.__builtin) throw C.error('RESOURCE_CONFLICT', '内置应用与已有应用 ID 冲突，保留已有应用: ' + item.appId);
-          if (builtinIsCurrent(current, item, builtin.hash)) { t.result({ appId: item.appId, revision: current.revision, unchanged: true }); return; }
+          if (current && current.__builtin !== true) throw C.error('RESOURCE_CONFLICT', '内置应用与已有应用 ID 冲突，保留已有应用: ' + item.appId);
         } else {
           store.assertEditable(current);
           if (!expected || (current ? current.revision : null) !== expected.revision
               || item.dataIncluded && (current && current.dataRevision || null) !== expected.dataRevision) throw C.error('REVISION_CONFLICT', '导入目标的源码或业务数据已变化，请重新检查覆盖选择');
         }
         t.get('app_permissions', item.appId, function (old) {
-          var p = builtin && old ? Object.assign({}, old) : store.initialPermissions(item.appId, scope);
+          if (builtin && current?.__builtinHash === builtin.hash && old
+              && (!defaults || current.__builtinPermissionsInitialized === BUILTIN_PERMISSION_VERSION
+                && typeof old.enabled === 'boolean' && Array.isArray(old.generationScope) && Array.isArray(old.resources))) {
+            t.result({ appId: item.appId, revision: current.revision, unchanged: true }); return;
+          }
+          var p = store.initialPermissions(item.appId, scope);
           if (!builtin && item.permissions) {
             p.enabled = item.permissions.enabled;
             p.resources = item.permissions.resources.slice();
           }
-          var permissionsInitialized = builtin && current && current.__builtinPermissionsInitialized === true;
-          // Earlier installers could save the declaration without applying it. Repair once,
-          // then preserve user choices regardless of permission generation or package updates.
-          if (defaults && (!old || !permissionsInitialized)) {
-            p.enabled = defaults.enabled;
-            p.generationScope = defaults.generationScope.slice();
-            p.resources = defaultResources.slice();
-            permissionsInitialized = true;
-          }
-          p.generation = old ? old.generation + 1 : 1;
+          if (defaults) Object.assign(p, builtinPermissions(defaults, current, old));
+          else if (builtin && old && current && !current.__builtinDefaultPermissions) Object.assign(p, old);
+          p.generation = (old?.generation || 0) + 1;
           if (old) p.channelGeneration = (old.channelGeneration || 1) + 1;
           t.store('app_permissions').put(p);
           var preserveData = item.dataIncluded === false;
@@ -171,13 +190,11 @@
           var meta = { appId: item.appId, name: item.name, normalizedName: C.normalizeName(item.name), slug: C.slug(item.slug === undefined && current ? current.slug : item.slug), icon: Object.prototype.hasOwnProperty.call(C.ICONS, item.icon) ? item.icon : 'fa-cube', description: item.description || '', createdAt: current && builtin ? current.createdAt : item.createdAt || Date.now(), updatedAt: Date.now(), lastUsedAt: current && current.lastUsedAt || 0, revision: revision, dataRevision: builtin && current ? current.dataRevision : C.revision(), sourceConversationId: builtin ? '' : item.sourceConversationId || '', slots: slots, unpublished: item.unpublished === true || !slots.published, bytes: bytes + assetBytes + dataBytes, dataBytes: dataBytes, assetBytes: assetBytes, assetBytesBySlot: assetBytesBySlot };
           if (current && Number.isSafeInteger(current.openCount)) meta.openCount = current.openCount;
           if (builtin) Object.assign(meta, { __builtin: true, __builtinFile: builtin.file, __builtinHash: builtin.hash });
-          if (defaults) meta.__builtinDefaultPermissions = defaults;
-          // Commit the marker atomically with the initialized permissions, never from a declaration alone.
-          if (permissionsInitialized) meta.__builtinPermissionsInitialized = true;
+          if (defaults) Object.assign(meta, { __builtinDefaultPermissions: defaults, __builtinPermissionsInitialized: BUILTIN_PERMISSION_VERSION });
           store.putMeta(t, meta); t.result({ appId: item.appId, revision: revision });
         });
       });
     });
   }
-  root.AppPackage = Object.freeze({ validateItem: validateItem, validateBuiltin: validateBuiltin, builtinSourceFiles: builtinSourceFiles, builtinIsCurrent: builtinIsCurrent, importApp: importApp });
+  root.AppPackage = Object.freeze({ validateItem: validateItem, validateBuiltin: validateBuiltin, builtinSourceFiles: builtinSourceFiles, importApp: importApp });
 })(globalThis);

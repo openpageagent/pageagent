@@ -37,16 +37,20 @@ export function createRadixFields(target, copy, change, paste) {
   return {
     customField,
     update(value) { for (const [base, input] of inputs) if (base !== active) input.value = value[base === 'custom' ? customBase : base] || ''; },
-    setBase(base) { if (customBase !== base && active === 'custom') active = null; customBase = base; },
+    setBase(base) {
+      if (customBase !== base) for (const [key, input] of inputs) if (key !== (active ?? 10)) input.value = '';
+      customBase = base; return active === 'custom';
+    },
     clear() { active = null; for (const input of inputs.values()) input.value = ''; }
   };
 }
 
 export function valueField(label, value, copy) {
-  const field = document.createElement('label'); field.className = 'value-field';
+  const field = document.createElement('div'); field.className = 'value-field';
   const title = document.createElement('span'); title.textContent = label;
   const row = document.createElement('div'); row.className = 'value-row';
   const input = document.createElement('input'); input.type = 'text'; input.readOnly = true;
+  input.setAttribute('aria-label', label);
   input.value = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
   const button = document.createElement('button'); button.type = 'button'; button.title = '复制 ' + label;
   button.setAttribute('aria-label', button.title); button.append(iconFor('copy'));
@@ -109,7 +113,7 @@ export function renderToolPreview(target, entry, body, value, copy, selectMatch,
     }
     const title = document.createElement('h3'); title.textContent = '词频';
     const filter = document.createElement('input'); filter.type = 'search'; filter.placeholder = '筛选词语'; filter.setAttribute('aria-label', '筛选词频');
-    const list = document.createElement('pre'); const render = () => { list.textContent = value.frequency.filter(([word]) => word.includes(filter.value)).map(([word, count]) => word + ': ' + count).join('\n'); };
+    const list = document.createElement('pre'); const render = () => { list.textContent = value.frequency.filter(([word]) => word.includes(body.options.caseSensitive ? filter.value : filter.value.toLowerCase())).map(([word, count]) => word + ': ' + count).join('\n') || '没有匹配的词语'; };
     filter.addEventListener('input', render); render(); target.append(title, filter, list); return true;
   }
   if (entry.tool === 'diffs') {
@@ -147,12 +151,25 @@ export function renderToolPreview(target, entry, body, value, copy, selectMatch,
       for (const [key, group] of Object.entries(match.namedGroups || {})) detail.append(valueField(key, group, copy));
       match.groups.forEach((group, i) => detail.append(valueField('Group ' + (i + 1), group, copy))); groups.append(detail); details.push(detail);
     }
-    filter.addEventListener('input', () => { for (const detail of details) detail.hidden = !detail.textContent.toLowerCase().includes(filter.value.toLowerCase()); });
     const navigation = document.createElement('div'), count = document.createElement('span'); navigation.className = 'diff-navigation'; count.textContent = value.matches.length + ' 个匹配'; navigation.append(count);
-    let active = -1;
+    let active = -1, visible = details.map((_, index) => index);
+    filter.addEventListener('input', () => {
+      const query = filter.value.toLowerCase(); visible = []; active = -1;
+      details.forEach((detail, index) => {
+        const content = detail.textContent + ' ' + [...detail.querySelectorAll('input')].map(input => input.value).join(' ');
+        detail.hidden = !content.toLowerCase().includes(query); if (!detail.hidden) visible.push(index);
+      });
+      count.textContent = visible.length + ' 个匹配';
+      for (const button of navigation.querySelectorAll('button')) button.disabled = !visible.length;
+    });
     for (const [label, step] of [['上一处', -1], ['下一处', 1]]) {
       const button = document.createElement('button'); button.type = 'button'; button.textContent = label; button.disabled = !value.matches.length;
-      button.addEventListener('click', () => { active = active < 0 ? step > 0 ? 0 : value.matches.length - 1 : (active + step + value.matches.length) % value.matches.length; selectMatch({ ...value.matches[active], order: active }); details[active].open = true; count.textContent = (active + 1) + ' / ' + value.matches.length + ' 个匹配'; }); navigation.append(button);
+      button.addEventListener('click', () => {
+        active = active < 0 ? step > 0 ? 0 : visible.length - 1 : (active + step + visible.length) % visible.length;
+        const index = visible[active]; selectMatch({ ...value.matches[index], order: index });
+        details[index].open = true; details[index].scrollIntoView({ block: 'nearest' });
+        count.textContent = (active + 1) + ' / ' + visible.length + ' 个匹配';
+      }); navigation.append(button);
     }
     target.append(navigation); layout.append(output, groups); target.append(layout); return true;
   }

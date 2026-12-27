@@ -201,9 +201,12 @@ if ($request.operation -eq 'clipboard') {
   }
   $pattern = $element.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
   function Test-WindowFocused($target) {
+    $targetHandle = $target.Current.NativeWindowHandle
     $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
     for ($depth = 0; $null -ne $focused -and $depth -lt 64; $depth++) {
       if ([System.Windows.Automation.Automation]::Compare($focused, $target)) { return $true }
+      if ($targetHandle -ne 0 -and $focused.Current.NativeWindowHandle -eq $targetHandle -and
+          $focused.Current.ProcessId -eq $target.Current.ProcessId) { return $true }
       # A focused dialog must not make its owner appear to be the active window.
       if ($focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Window -or
           $focused.GetCurrentPropertyValue([System.Windows.Automation.AutomationElement]::IsWindowPatternAvailableProperty)) { return $false }
@@ -227,15 +230,31 @@ if ($request.operation -eq 'clipboard') {
         $restore[$index].SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Normal)
       }
     }
-    try { $element.SetFocus() } catch { }
+    if ($element.Current.IsKeyboardFocusable -and !(Test-WindowFocused $element)) {
+      try { $element.SetFocus() } catch { }
+    }
     if (!(Test-WindowFocused $element)) {
       $shell = New-Object -ComObject WScript.Shell
-      [void]$shell.AppActivate([int]$request.pid)
-      # AppActivate selects a process, so always refocus and verify the exact window.
-      try { $element.SetFocus() } catch { }
+      $activatedByTitle = $false
+      if ($visited -gt 1 -and $request.title -notmatch '^\s*\d*\s*$') {
+        $titleFilter = [System.Windows.Automation.PropertyCondition]::new(
+          [System.Windows.Automation.AutomationElement]::NameProperty, [string]$request.title,
+          [System.Windows.Automation.PropertyConditionFlags]::IgnoreCase)
+        $named = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+          [System.Windows.Automation.TreeScope]::Children, $titleFilter)
+        if ($named.Count -eq 1 -and [System.Windows.Automation.Automation]::Compare($named[0], $element)) {
+          $activatedByTitle = $shell.AppActivate([string]$request.title)
+        }
+      }
+      if (!$activatedByTitle) {
+        [void]$shell.AppActivate([int]$request.pid)
+      }
     }
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
       if ($pattern.Current.WindowVisualState -ne [System.Windows.Automation.WindowVisualState]::Minimized -and (Test-WindowFocused $element)) { break }
+      if (($attempt -eq 0 -or $attempt -eq 3) -and $element.Current.IsKeyboardFocusable) {
+        try { $element.SetFocus() } catch { }
+      }
       Start-Sleep -Milliseconds 100
     }
   }
@@ -250,7 +269,7 @@ if ($request.operation -eq 'clipboard') {
   $rect = $current.BoundingRectangle
   if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { throw '窗口边界不可用，请确认窗口已恢复显示' }
   $active = Test-WindowFocused $element
-  if ($request.action -eq 'activate' -and !$active) { throw '系统未将指定窗口切换到前台，请检查桌面和进程权限' }
+  if ($request.action -eq 'activate' -and !$active) { throw "未确认目标窗口获得焦点：$($request.title) (PID $($request.pid))" }
   # UI Automation reports physical screen coordinates; no DPI-virtualized Win32 rectangle.
   $left = [Math]::Ceiling($rect.Left)
   $top = [Math]::Ceiling($rect.Top)

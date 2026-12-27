@@ -86,6 +86,7 @@ HTTP MCP 可通过 `POST /bots/accounts/{id}/mail` 独立发送，支持 `to`、
 | `{{notification.flowId}}`、`{{notification.runId}}` | 流程 ID、运行编号 |
 | `{{notification.trigger}}` | 触发方式 |
 | `{{notification.startedAt}}`、`{{notification.endedAt}}` | 开始、结束时间（UTC） |
+| `{{notificationUtc8.startedAt}}`、`{{notificationUtc8.endedAt}}` | 开始、结束时间（UTC+8，`YYYY-MM-DD HH:mm:ss`） |
 
 正文示例：
 
@@ -97,7 +98,7 @@ HTTP MCP 可通过 `POST /bots/accounts/{id}/mail` 独立发送，支持 `to`、
 
 变量取流程结束时的值，多轮运行取最后一轮；失败时尚未生成的变量按普通插值输出空字符串，`{{json 变量名}}` 输出 `null`。
 
-`notification` 是通知专用变量，不修改流程上下文。
+`notification` 和 `notificationUtc8` 仅在通知模板中可用。
 
 模板只插值一次，变量内容里的模板标记不会再次展开。
 

@@ -61,7 +61,7 @@
           onFailure: { type: 'boolean', description: '最终失败时发送一次' },
           to: { type: 'string', maxLength: 26000, description: '固定收件邮箱，用逗号、分号或空白分隔；启用通知时至少一个，最多 100 个，不支持模板' },
           subject: { type: 'string', maxLength: 998, description: '邮件主题模板，省略时使用默认主题。支持 {{input.字段}}、{{变量名}} 和 {{notification.flowLabel}}、{{notification.statusLabel}}；启用通知时不能为空' },
-          body: { type: 'string', maxLength: 1048576, description: '纯文本正文模板，省略时使用默认正文。支持流程结束时的 {{input.字段}}、{{变量名}}、{{json 变量名}}；notification 提供 flowLabel、flowId、runId、trigger、status（success/failed）、statusLabel（成功/失败）、startedAt、endedAt（UTC）、error（失败原因）。notification 是通知专用变量，未生成的普通变量显示为空；渲染后正文最多 1MB' },
+          body: { type: 'string', maxLength: 1048576, description: '纯文本正文模板，省略时使用默认正文。支持流程结束时的 {{input.字段}}、{{变量名}}、{{json 变量名}}。notification 提供 flowLabel、flowId、runId、trigger、status（success/failed）、statusLabel（成功/失败）、startedAt、endedAt（UTC）、error（失败原因）。{{notificationUtc8.startedAt}} 和 {{notificationUtc8.endedAt}} 使用 UTC+8。notification 和 notificationUtc8 是通知专用变量，未生成的普通变量显示为空。渲染后正文最多 1MB' },
         },
         additionalProperties: false,
       },

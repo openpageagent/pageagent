@@ -67,13 +67,20 @@
       if (!installed) installed = (async function () {
         var items = await loadBundles();
         if (currentIds) {
-          var converted = await store.tx(['app_meta'], 'readwrite', function (t) {
+          var converted = await store.tx(['app_meta', 'app_permissions'], 'readwrite', function (t) {
             var updated = [], request = t.store('app_meta').openCursor();
             request.onsuccess = function () {
               var cursor = request.result;
               if (!cursor) { t.result(updated); return; }
               var meta = cursor.value;
               if (meta.__builtin === true && !currentIds.has(meta.appId)) {
+                if (meta.__builtinDefaultPermissions) t.get('app_permissions', meta.appId, function (permission) {
+                  if (!permission) return;
+                  var initial = store.initialPermissions(meta.appId, permission.generationScope);
+                  initial.generation = permission.generation + 1;
+                  initial.channelGeneration = (permission.channelGeneration || 1) + 1;
+                  t.store('app_permissions').put(initial);
+                });
                 delete meta.__builtin;
                 delete meta.__builtinFile;
                 delete meta.__builtinHash;
@@ -82,18 +89,16 @@
                 meta.revision = root.AppContract.revision();
                 meta.updatedAt = Date.now();
                 cursor.update(meta);
-                updated.push({ appId: meta.appId, revision: meta.revision });
+                updated.push(meta.appId);
               }
               cursor.continue();
             };
           });
-          converted.forEach(function (app) { store.emit(app.appId, 'metadata', null, app.revision); });
+          converted.forEach(function (appId) { store.emit(appId, 'permissions'); });
         }
         for (var item of items) {
           for (var app of item.bundle.apps) {
             try {
-              var current = await store.get('app_meta', app.appId);
-              if (root.AppPackage.builtinIsCurrent(current, app, item.hash)) continue;
               var result = await root.AppPackage.importApp(store, app, app.generationScope, null, item);
               if (!result.unchanged) store.emit(app.appId, 'imported', null, result.revision);
             } catch (error) { warn(new Error(item.file + ' / ' + app.appId + ': ' + error.message)); }

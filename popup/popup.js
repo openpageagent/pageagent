@@ -7,6 +7,7 @@
   var status = document.getElementById('status');
   var retry = document.getElementById('retry');
   var sidepanel = document.getElementById('open-sidepanel');
+  var conversationButton = document.getElementById('open-conversation');
   var options = document.getElementById('open-options');
   var aboutButton = document.getElementById('open-about');
   var releaseBadge = document.getElementById('release-update');
@@ -133,6 +134,20 @@
       window.close();
     }).catch(fail).finally(function () { sidepanel.disabled = false; });
   });
+  conversationButton.addEventListener('click', async function () {
+    conversationButton.disabled = true;
+    try {
+      var tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tabs.length) throw new Error('未找到当前标签页');
+      var response = await chrome.tabs.sendMessage(tabs[0].id, {
+        type: 'OPEN_PAGE_CONVERSATION',
+      }, { frameId: 0 });
+      if (!response) throw new Error('页面未响应');
+      if (!response.ok) throw new Error(response.error || '打开页面对话失败');
+      window.close();
+    } catch (error) { fail(error); }
+    finally { conversationButton.disabled = false; }
+  });
   options.addEventListener('click', function () {
     options.disabled = true;
     chrome.runtime.openOptionsPage().then(function () {
@@ -165,7 +180,7 @@
   });
   chrome.commands.getAll().then(function (commands) {
     commands.forEach(function (command) {
-      if (!['open-sidepanel', 'open-options'].includes(command.name) || !command.shortcut) return;
+      if (!['open-sidepanel', 'open-conversation', 'open-options'].includes(command.name) || !command.shortcut) return;
       var button = document.getElementById(command.name);
       var shortcut = button.querySelector('kbd');
       var shortcutLabel = command.shortcut.replace(/\bComma\b/gi, ',').replace(/\bPeriod\b/gi, '.');

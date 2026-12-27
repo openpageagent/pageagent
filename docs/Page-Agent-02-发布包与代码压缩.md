@@ -1,23 +1,22 @@
 # Page Agent 发布包与代码压缩
 
-发布包由根目录的 `page-agent-build.sh` 生成，格式为 ZIP。安装和打包命令见[安装与打包](./Page-Agent-00-安装与打包.md)。
+扩展与 MCP Server 分别发布为 ZIP。打包命令和自定义路径见[生成 ZIP](./Page-Agent-00-安装与打包.md#生成-zip)。
 
 ## 产物
 
-版本号读取自 `manifest.json`，输出为：
-
-```text
-dist/page-agent-extension-<version>/
-dist/page-agent-extension-<version>.zip
-```
-
-ZIP 内的顶层目录固定为 `page-agent-extension/`，其中直接包含 `manifest.json`。`--no-minify` 输出的 ZIP 带 `-no-minify` 后缀；`--zip <path>` 指定 ZIP 路径。
+| 版本来源 | 默认 ZIP 路径 | 解压后的顶层目录 |
+| --- | --- | --- |
+| `manifest.json` | `dist/page-agent-extension-<version>.zip` | `page-agent-extension/` |
+| `mcp-server/package.json` | `dist/page-agent-server-<version>.zip` | `page-agent-server/` |
 
 ## 打包内容
 
-包内包含扩展运行文件、内置资源、第三方运行时及许可证。MCP Server 位于 `mcp-server/page-agent-mcp-server.cjs`；Dockerfile、构建脚本、Compose、构建过滤规则和启动脚本统一位于 `docker/`，保留源码中的目录结构，可按 [Docker 部署说明](../docker/README.md) 部署。
+- **扩展包**：加载含 `manifest.json` 的目录。包内有内置资源、第三方运行时和 `docker/` 浏览器部署文件，不含服务端。
+- **服务端包**：`mcp-server/` 下有服务入口 `page-agent-mcp-server.cjs`、桥接 `page-agent-acp-bridge.cjs` 和桌面依赖 `node_modules/`。请保留其中的 `robotjs` 预编译模块和 `node-gyp-build` 加载器。服务端部署文件在 `docker/mcp-server/`。
 
-`docs/`、测试目录、Git 元数据、开发依赖和包管理文件不进入发布包。
+两包各附许可证。[Docker 部署](../docker/README.md)时先构建服务端镜像，再按需构建浏览器镜像。
+
+`docs/`、测试目录、Git 元数据、开发依赖、项目根目录的 `package.json` 和锁文件不进入发布包。
 
 ## 压缩行为
 
@@ -29,4 +28,4 @@ ZIP 内的顶层目录固定为 `page-agent-extension/`，其中直接包含 `ma
 
 内置应用、内置 Skill 和应用默认主题保留可读源码；部分第三方运行时不重复压缩。
 
-`--no-minify` 原样复制扩展 JS/CSS，仍同步内置索引、准备运行时并打包 MCP Server。MCP 单文件由 esbuild 独立压缩，不受该选项影响。
+`--no-minify` 仅保留扩展 JS/CSS 原格式，服务端仍由 esbuild 压缩。

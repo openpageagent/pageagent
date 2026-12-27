@@ -3,10 +3,13 @@
   const H = U.handlers;
   H.base64 = async (input, operation, options) => {
     if (operation === 'encode') { const value = U.base64(U.bytes(input, options.inputEncoding)); return options.urlSafe ? value.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : value; }
-    const bytes = U.unbase64(input);
+    const { base64Source, decodedType } = await import('./base64-file.js');
+    const source = base64Source(input), encoded = source.encoded.replace(/\s/g, '');
+    if ((!encoded && input) || encoded.includes('=') && encoded.length % 4) throw new Error('Base64 内容为空或填充不正确');
+    const bytes = U.unbase64(encoded);
     if (options.outputEncoding === 'hex') return U.hex(bytes);
-    if (options.outputEncoding === 'download') return { mime: 'application/octet-stream', filename: 'decoded.bin', content: U.base64(bytes), encoding: 'base64' };
-    if (options.outputEncoding === 'image') return { mime: 'image', content: await H.base64Image(input, 'decode'), filename: 'decoded-image' };
+    if (options.outputEncoding === 'download') return { ...decodedType(bytes, source.declared), content: U.base64(bytes), encoding: 'base64' };
+    if (options.outputEncoding === 'image') return { mime: 'image', content: await H.base64Image(encoded, 'decode'), filename: 'decoded-image' };
     return U.decoder.decode(bytes);
   };
   H.base64Image = async (input, operation, options = {}) => {

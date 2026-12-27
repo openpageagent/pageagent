@@ -20,7 +20,11 @@
   $('client-config').textContent = JSON.stringify({ mcpServers: { 'page-agent': {
     type: 'streamableHttp', url: endpoint, headers: { Authorization: 'Bearer <HTTP令牌>' },
   } } }, null, 2);
+  $('acp-env').textContent = 'PAGE_AGENT_ACP_SERVER_URL=' + endpoint + '?mcpClientId=<扩展客户端ID>\n'
+    + 'PAGE_AGENT_HTTP_BEARER_TOKEN=<HTTP令牌>';
   const devtoolsPanel = window.DevToolsPanel.create({ $, el, button, itemCard, switchLabel, passwordInput, admin, request, run, toast, confirmAction });
+  const httpMcpPanel = window.HttpMcpClientsPanel.create({ $, el, button, itemCard, switchLabel, passwordInput, admin, request, run, toast, confirmAction });
+  const directoriesPanel = window.DirectoriesPanel.create({ $, el, button, itemCard, admin, request, run, toast, confirmAction });
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -68,6 +72,8 @@
     });
     $('token').disabled = busy; $('editor-fields').disabled = busy; $('account-drawer-fields').disabled = busy;
     devtoolsPanel.lock(busy);
+    httpMcpPanel.lock(busy);
+    directoriesPanel.lock(busy);
     document.querySelectorAll('.reply-form textarea').forEach(node => { node.disabled = busy; });
     $('adapter').disabled = busy || !!selected; $('add').disabled = busy || !catalog.length;
     $('name').disabled = busy || !$('adapter').value;
@@ -108,6 +114,8 @@
     closeEditor(); closeDrawer(); catalog = []; clients = []; snapshot = null; auditItems = [];
     $('server-name').textContent = 'MCP Server';
     devtoolsPanel.reset();
+    httpMcpPanel.reset();
+    directoriesPanel.reset();
     for (const scope of ['accounts', 'devtools']) {
       $(scope + '-transfer-result').hidden = true; $(scope + '-transfer-result').textContent = '';
       $('file-import-' + scope).value = '';
@@ -241,7 +249,8 @@
     const identity = button('ID: ' + id, () => copy(id), 'item-id');
     identity.title = '点击复制 ID: ' + id; identity.setAttribute('aria-label', '复制 ID: ' + id);
     const summary = el('span', description, 'item-sub'); summary.title = description;
-    const end = el('span', undefined, 'item-card-end'); end.append(identity, ...actions, badge(state));
+    const end = el('span', undefined, 'item-card-end'); end.append(identity, ...actions);
+    if (state) end.append(badge(state));
     card.append(title, el('span', tag, 'badge'), summary, end);
     return card;
   }
@@ -654,13 +663,21 @@
     $('sample-time').textContent = '更新于 ' + date(data.sampledAt) + ' · 自动刷新间隔 5 秒';
     $('runtime-summary').replaceChildren();
     metric($('runtime-summary'), 'WebSocket', data.websocket.listening ? '监听中' : '已停止', '端口 ' + (data.websocket.address?.port || '—') + ' · ' + data.websocket.sockets + ' 个连接');
-    metric($('runtime-summary'), '扩展客户端', data.clients.filter(item => item.state === 'ready').length + ' / ' + data.clients.length, '已就绪 / 已配对');
+    const extensions = data.clients.filter(item => item.type === 'extension'), httpClients = data.clients.filter(item => item.type === 'mcp');
+    metric($('runtime-summary'), '扩展客户端', extensions.filter(item => item.state === 'ready').length + ' / ' + extensions.length, '已就绪 / 已配对');
+    metric($('runtime-summary'), 'HTTP MCP 客户端', httpClients.filter(item => item.state === 'ready').length + ' / ' + httpClients.length, '已就绪 / 已配置');
     metric($('runtime-summary'), 'HTTP 会话', data.sessions.length, '包含当前配置页');
     metric($('runtime-summary'), '运行时间', Math.floor(data.uptime / 60) + ' 分钟', '服务进程');
     $('clients').replaceChildren();
     for (const item of data.clients) {
       const detail = drawerButton('详情', () => {
         openDrawer(item.name);
+        if (item.type === 'mcp') {
+          $('detail-content').append(details({ 客户端ID: item.clientId, 接入方式: 'HTTP MCP', 状态: labels[item.state] || item.state,
+            地址: item.address, 来源: item.builtIn ? '内置配置' : '页面配置', 工具数量: item.toolCount, 版本: item.version,
+            连接时间: date(item.connectedAt), 最近活动: date(item.lastSeenAt), 待返回请求: item.pendingRequestCount, 错误: item.error || '—' }));
+          return;
+        }
         $('detail-content').append(details({ 客户端ID: item.clientId, 状态: labels[item.state] || item.state, 地址: item.address,
           浏览环境: item.incognito ? '隐身' : '普通', 扩展ID: item.extensionId, 版本: item.version,
           配对时间: date(item.createdAt), 连接时间: date(item.connectedAt), 最近心跳: date(item.lastSeenAt),
@@ -670,9 +687,9 @@
           await admin('revoke', { pairingId: item.pairingId }); closeDrawer(); await refreshRuntime(); toast('已撤销');
         }, 'btn-danger'));
       });
-      $('clients').append(itemCard(item.name, item.incognito ? '隐身客户端' : '扩展客户端', item.state, item.clientId, item.address || '尚未连接', [detail]));
+      $('clients').append(itemCard(item.name, item.type === 'mcp' ? 'HTTP MCP' : item.incognito ? 'WebSocket · 隐身扩展' : 'WebSocket · 扩展', item.state, item.clientId, item.address || '尚未连接', [detail]));
     }
-    if (!data.clients.length) empty($('clients'), '还没有配对客户端');
+    if (!data.clients.length) empty($('clients'), '还没有接入客户端');
     $('sessions').replaceChildren();
     for (const item of data.sessions) {
       const detail = drawerButton('详情', () => {
@@ -729,9 +746,19 @@
     auditItems = (await admin('audit')).items; updateAuditChoices(); filterAudit();
   }
   async function refreshConnection() {
-    const [tools, local, data] = await together([rpc('tools/list'), request('GET', '/local'), admin('status')]);
-    renderRuntime(data); $('tools').replaceChildren(); $('tool-count').textContent = tools.tools.length;
-    for (const tool of tools.tools) {
+    if (!httpMcpPanel.dirty) await httpMcpPanel.refresh();
+    if (!directoriesPanel.dirty) await directoriesPanel.refresh();
+    const readTools = async () => {
+      const tools = []; let cursor;
+      do {
+        const page = await rpc('tools/list', cursor ? { cursor } : {});
+        tools.push(...page.tools); cursor = page.nextCursor;
+      } while (cursor);
+      return tools;
+    };
+    const [tools, local, data] = await together([readTools(), request('GET', '/local'), admin('status')]);
+    renderRuntime(data); $('tools').replaceChildren(); $('tool-count').textContent = tools.length;
+    for (const tool of tools) {
       const entry = el('details', undefined, 'reference-panel drawer-guide'), content = el('div', undefined, 'drawer-guide-content');
       content.append(el('p', tool.description, 'form-help'), el('pre', JSON.stringify(tool.inputSchema, null, 2)));
       entry.append(el('summary', tool.name), content);
@@ -765,7 +792,7 @@
     });
   });
   $('logout').onclick = () => run(async () => {
-    if ((dirty || devtoolsPanel.dirty) && !await confirmAction('有未保存的配置，是否放弃并退出令牌登录？', '退出令牌登录', '退出', '继续编辑')) return;
+    if ((dirty || devtoolsPanel.dirty || httpMcpPanel.dirty || directoriesPanel.dirty) && !await confirmAction('有未保存的配置，是否放弃并退出令牌登录？', '退出令牌登录', '退出', '继续编辑')) return;
     try { await transport('/mcp', 'DELETE'); } finally { resetSession(); }
   });
   $('nav').querySelectorAll('button').forEach(node => {
@@ -813,6 +840,7 @@
   $('editor').addEventListener('submit', event => { event.preventDefault(); run(saveAccount); });
   $('copy-endpoint').onclick = () => run(() => copy(endpoint));
   $('copy-config').onclick = () => run(() => copy($('client-config').textContent));
+  $('copy-acp-env').onclick = () => run(() => copy($('acp-env').textContent));
   $('copy-prompt').onclick = () => run(() => copy($('usage-prompt').textContent));
   $('pair').onclick = () => run(async () => {
     const url = new URL($('ws-url').value.trim());
@@ -844,7 +872,7 @@
     if (!authenticated || busy || document.hidden || $('drawer').open || panel !== 'runtime-panel' || !$('auto-refresh').checked) return;
     run(refreshRuntime);
   }, 5000);
-  addEventListener('beforeunload', event => { if (dirty || messageDirty || devtoolsPanel.dirty || busy || accountSectionDirty()) { event.preventDefault(); event.returnValue = ''; } });
+  addEventListener('beforeunload', event => { if (dirty || messageDirty || devtoolsPanel.dirty || httpMcpPanel.dirty || directoriesPanel.dirty || busy || accountSectionDirty()) { event.preventDefault(); event.returnValue = ''; } });
   try { credential = sessionStorage.getItem(credentialKey) || ''; }
   catch (_) { /* Fall back to manual login when browser storage is unavailable. */ }
   lock();

@@ -13,6 +13,15 @@
   }
   function manage(operation, input) { return chrome.runtime.sendMessage({ type: 'APP_MANAGE', operation: operation, input: input }).then(function (response) { if (response.error) throw Object.assign(new Error(response.error.message), response.error); return response.result; }); }
   function moduleId(kind) { return { 'flow-groups': 'flowGroups', 'model-services': 'modelSettings', connections: 'mcpSettings' }[kind] || kind; }
+  function dependencyLabel(pkg, uri) {
+    var match = /^\/([^/]+)\/([^/]+)$/.exec(uri);
+    if (!match) return '无效依赖';
+    var module = pkg.modules[moduleId(match[1])], id = decodeURIComponent(match[2]);
+    var item = module && module.items && module.items[id];
+    if (match[1] === 'model-services') item = module?.value?.services?.find(function (service) { return service.id === id; });
+    var title = item && (item.label || item.name || item.title || item.alias);
+    return root.ConversationProfileSchema.resourceLabel(uri) + '「' + (title || id) + '」';
+  }
   function keyOf(item) { return item.kind === 'model-services' ? 'service:' + item.id : item.id; }
   function controlItem(item) {
     var slots = {};
@@ -76,7 +85,7 @@
       var app = pkg.modules.apps.items[id];
       (app.required || []).forEach(function (dependency) {
         if (dependency.builtin) return;
-        if (!Object.prototype.hasOwnProperty.call(plan, dependency.module) || plan[dependency.module] !== null && !plan[dependency.module].includes(dependency.id)) throw new Error(app.name + ' 需要同时选择依赖 ' + dependency.uri);
+        if (!Object.prototype.hasOwnProperty.call(plan, dependency.module) || plan[dependency.module] !== null && !plan[dependency.module].includes(dependency.id)) throw new Error(app.name + ' 需要同时选择' + dependencyLabel(pkg, dependency.uri));
       });
     });
   }
@@ -96,7 +105,8 @@
       if (item.appId !== appId) throw new Error('应用包的条目 ID 与 appId 不一致：' + appId);
       await work('validate', { item: item, scope: scope });
       var result = await manage('preflight-import', { item: controlItem(item), modules: dependencyModules(pkg.modules), scope: scope, plan: plan, rebindConnections: rebindConnections === true });
-      if (result.conflicts.length && (!confirmAction || !await confirmAction('以下应用或共享依赖内容不同，是否覆盖？\n' + result.conflicts.join('\n')))) throw new Error('已取消冲突导入，尚未写入');
+      var conflicts = result.conflicts.map(function (uri) { return dependencyLabel(pkg, uri); });
+      if (conflicts.length && (!confirmAction || !await confirmAction('以下应用或共享依赖内容不同，是否覆盖？\n' + conflicts.join('\n')))) throw new Error('已取消冲突导入，尚未写入');
       expected[appId] = { revision: result.revision, dataRevision: result.dataRevision, bindings: result.bindings };
       if (rebindConnections) Object.keys(item.slots).forEach(function (slot) {
         item.slots[slot].dependencies = result.bindings[slot]; item.slots[slot].actions = result.actions[slot];

@@ -58,7 +58,9 @@
     raw = raw || {};
     if (raw.input_tokens !== undefined && raw.input_tokens !== null) target.inputTokens = Number(raw.input_tokens) || 0;
     if (raw.output_tokens !== undefined && raw.output_tokens !== null) target.outputTokens = Number(raw.output_tokens) || 0;
-    if (raw.cache_read_input_tokens !== undefined && raw.cache_read_input_tokens !== null) target.cacheReadTokens = Number(raw.cache_read_input_tokens) || 0;
+    var cached = utils.tokenCount(raw.cache_read_input_tokens);
+    if (cached !== undefined) target.cacheReadTokens = cached;
+    target.cacheReadKnown = cached !== undefined || target.cacheReadKnown === true;
     if (raw.cache_creation_input_tokens !== undefined && raw.cache_creation_input_tokens !== null) target.cacheWriteTokens = Number(raw.cache_creation_input_tokens) || 0;
     var reasoning = raw.output_tokens_details && raw.output_tokens_details.thinking_tokens;
     if (reasoning !== undefined && reasoning !== null) target.reasoningTokens = Number(reasoning) || 0;
@@ -179,6 +181,11 @@
       });
       body = compatibleRequest.body;
       headers = compatibleRequest.headers;
+      var diagnostic = input.summaryDiagnostics;
+      if (diagnostic) {
+        diagnostic.thinkingMode = body.thinking && body.thinking.type || 'auto';
+        diagnostic.thinkingBudgetTokens = body.thinking && body.thinking.budget_tokens;
+      }
       var opened = null;
       var responseId = '';
       var responseModel = '';
@@ -188,6 +195,15 @@
       var sawMessageStop = false;
       var blocks = [];
       var blockByIndex = new Map();
+
+      function applyStopReason(reason, details) {
+        if (!reason) return;
+        if (diagnostic) {
+          if (finish) throw new Error('Anthropic summary returned multiple stop reasons');
+          diagnostic.responseStatus = reason;
+        }
+        finish = diagnostic && reason === 'model_context_window_exceeded' ? 'context_overflow' : finishReason(reason, details);
+      }
 
       function startBlock(index, contentBlock) {
         var block;
@@ -229,6 +245,7 @@
           maxRetries: settings.maxRetries !== undefined ? settings.maxRetries : service.maxRetries,
           maxRetryDelayMs: settings.maxRetryDelayMs || service.maxRetryDelayMs,
           trace: input.providerTrace,
+          summaryDiagnostics: input.summaryDiagnostics,
         });
       }
 
@@ -242,26 +259,47 @@
           opened = await openStream();
         }
         emit(input, { type: 'model_start', apiStyle: API_STYLE, model: model });
-        for await (var sse of SSE.iterate(opened.response.body, opened.signal)) {
+        for await (var sse of SSE.responseEvents(opened, diagnostic)) {
           if (opened.touch) opened.touch();
           if (sse.event === 'error') {
             var errorPayload;
-            try { errorPayload = SSE.parseJson(sse); } catch (_) { errorPayload = null; }
+            try { errorPayload = SSE.parseJson(sse, diagnostic); } catch (_) { errorPayload = null; }
+            utils.observeSummary(input, API_STYLE, errorPayload);
             throw new Error(utils.errorMessageFromBody(errorPayload) || sse.data || 'Anthropic SSE error');
           }
-          var event = SSE.parseJson(sse);
-          var type = String(event.type || sse.event || '');
+          var event = SSE.parseJson(sse, diagnostic);
+          var type = String(event.type || sse.event || (sse.plain ? 'message' : ''));
           if (type === 'ping') continue;
-          if (type === 'message_start') {
+          if (diagnostic && (type === 'error' || event.error)) {
+            utils.observeSummary(input, API_STYLE, event);
+            throw new Error('Anthropic summary request failed');
+          }
+          if (diagnostic && sawMessageStop) throw new Error('Anthropic summary received events after message_stop');
+          if (sse.plain && type === 'message') {
+            utils.observeSummary(input, API_STYLE, event);
+            applyUsage(usage, event.usage);
+            responseId = String(event.id || '');
+            responseModel = String(event.model || '');
+            applyStopReason(event.stop_reason, event.stop_details);
+            sawMessageStart = sawMessageStop = true;
+            if (Array.isArray(event.content)) event.content.forEach(function (part, index) { startBlock(index, part); });
+          } else if (type === 'message_start') {
+            utils.observeSummary(input, API_STYLE, event.message);
+            if (diagnostic && sawMessageStart) throw new Error('Anthropic summary returned multiple messages');
             sawMessageStart = true;
             responseId = String(event.message && event.message.id || '');
             responseModel = String(event.message && event.message.model || '');
             applyUsage(usage, event.message && event.message.usage);
           } else if (type === 'content_block_start') {
+            if (diagnostic && blockByIndex.has(Number(event.index))) throw new Error('Anthropic summary received duplicate content block');
             emitToolProgress(startBlock(event.index, event.content_block || {}));
           } else if (type === 'content_block_delta') {
             var block = blockByIndex.get(Number(event.index));
             var delta = event.delta || {};
+            if (diagnostic && delta.type === 'text_delta' && (!block || block.type !== 'text')) {
+              diagnostic.incompleteReason = 'missing_text_block';
+              throw new Error('Anthropic summary text is missing its content block');
+            }
             if (!block) continue;
             if (delta.type === 'text_delta' && block.type === 'text') {
               block.text += String(delta.text || '');
@@ -284,13 +322,19 @@
             }
             blockByIndex.delete(Number(event.index));
           } else if (type === 'message_delta') {
-            if (event.delta && event.delta.stop_reason) finish = finishReason(event.delta.stop_reason, event.delta.stop_details);
+            utils.observeSummary(input, API_STYLE, event);
+            if (event.delta) applyStopReason(event.delta.stop_reason, event.delta.stop_details);
             applyUsage(usage, event.usage);
           } else if (type === 'message_stop') {
             sawMessageStop = true;
           }
         }
         if (opened.signal.aborted) throw utils.normalizeError(null, opened.signal);
+        if (diagnostic && diagnostic.received && (!sawMessageStart || !sawMessageStop || !finish || diagnostic.responseMode !== 'json' && blockByIndex.size)) {
+          diagnostic.incompleteReason = !sawMessageStart ? 'missing_message_start' : !sawMessageStop ? 'missing_message_stop'
+            : !finish ? 'missing_stop_reason' : 'unclosed_content_block';
+          throw new Error('Anthropic summary message is incomplete');
+        }
         if (!sawMessageStart) throw new Error('Anthropic stream ended without message_start');
         if (!sawMessageStop) throw new Error('Anthropic stream ended before message_stop');
         if (!finish) throw new Error('Anthropic stream ended without stop_reason');
@@ -325,6 +369,7 @@
         return result;
       } catch (error) {
         var normalized = utils.normalizeError(error, opened && opened.signal || input.signal);
+        if (usage.cacheReadKnown || usage.totalTokens > 0) normalized.providerUsage = usage;
         if (opened && opened.failTrace) await opened.failTrace(normalized);
         emit(input, {
           type: 'model_end', apiStyle: API_STYLE, model: model,

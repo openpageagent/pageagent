@@ -28,6 +28,8 @@ HTTP 方法 + canonical resource path + 可选 query + Runtime 前置条件
 /flows                Flow、节点和运行
 /flow-groups          FlowGroup 和运行
 /conversations        对话、消息、事件和生成
+/current/offloads     列出或卸载当前话题记录，卸载时可附摘要
+/current/offloaded    只读查询已卸载的详情
 /runs                 运行状态、报告和调试快照
 /recordings/{id}       页面录制素材
 /pages                页面配置
@@ -45,7 +47,7 @@ HTTP 方法 + canonical resource path + 可选 query + Runtime 前置条件
 /mcp-servers           外部 MCP 服务器和工具
 /mcp-calls             MCP 调用记录
 /local                本地文件、命令、桌面及环境查询
-/utilities            离线计算工具
+/utilities            内置工具
 /system-settings      系统设置
 /mail-settings        邮件设置与发送
 /config               扩展配置
@@ -119,7 +121,7 @@ POST、PUT、PATCH、DELETE 均接受 `preconditions` 和 `idempotencyKey`。
 
 ## 响应 Envelope
 
-ARP 完整响应使用统一外壳。模型 GET 默认可返回路由声明的内容；设置 `responseMode: "full"` 获取完整响应：
+GET 默认返回路由声明的内容。设置 `responseMode: "full"` 可请求完整响应，模型仍只能读取授权、脱敏后的内容：
 
 ```json
 {
@@ -143,6 +145,58 @@ ARP 转发保留目标响应状态和回执。异步操作还返回 `operationUr
 
 错误包含结构化 `code`、`retryable` 和 `details`。
 
+## 话题治理与卸载详情契约
+
+仅限当前助手在本次运行的话题和分支内调用，不接受外部话题、分支、载荷引用或重放参数。读取工具结果时按原路径和方法重新鉴权。内部请求、系统提示、推理、受限资源和详情查询自身的结果不可查。
+
+| 方法与路径 | 输入与结果 |
+| --- | --- |
+| `GET /current/offloads` | 只列已完成的 GET／OPTIONS 明细、独立回答和活动摘要的序号等定位信息。按序号倒序，将 `nextBeforeSequence` 传给 `beforeSequence` 翻页。 |
+| `POST /current/offloads` | `sequences` 选 1–20 个序号，可不连续。整批成功才生效，每项返回 `sequence`、`changed` 和只读 `detail`。重试复用幂等键。 |
+| `GET /current/offloaded` | 只读已卸载的大结果、被摘要替代的记录及主动卸载的明细或摘要。用 `OPTIONS` 查询参数。 |
+
+`action=offload` 不得传 `summary`。`action=summarize` 必须提供[八字段摘要](./Page-Agent-09-ARP工具调用.md#话题治理)，目标非空，至少一项有效交接内容，序列化后不超过 2048 字符。
+
+两种 GET 的 `limit` 默认 8，范围 1–20。`GET /current/offloaded` 每片最多 1024 个 UTF-16 单元，每页约 8000 个序列化字符。
+
+| 详情查询参数 | 用法 |
+| --- | --- |
+| `role` | 按 `user`、`assistant`、`tool` 或 `summary` 筛选 |
+| `sequence` | 指定记录。省略时按序号升序返回，未搜索时工具只列定位信息 |
+| `path` | 指定 `sequence` 后用 JSON Pointer 取字段。字符串按原文读取，其他值返回脱敏后的 JSON |
+| `q` | 默认按正则逐行匹配（最多 256 字符），忽略大小写。每行只返回首个命中，行号从 1 开始 |
+| `fixedStrings`、`caseSensitive` | 前者设为 `true` 按字面匹配（最多 4096 字符），后者设为 `true` 区分大小写 |
+| `context`、`before`、`after` | `context` 指定命中行前后的行数（默认 0）。`before`、`after` 分别覆盖前、后行数，均为 0–20 |
+| `offset` | 须指定 `sequence`，不能与 `q` 并用。与 `matchOffset` 均从 0 起按 UTF-16 单元计，保留原换行。片段不全时按 `contextRange.offset` [续读原文](./Page-Agent-09-ARP工具调用.md#查回已卸载的对话详情) |
+| `cursor` | 传入 `nextCursor` 翻页。话题、分支、卸载版本或查询条件变化后须重新查询 |
+
+### 自动卸载
+
+工具结果首次进入主模型上下文时，按剩余空间保留原结果或改用回执。自动卸载不改变 ARP 响应、客户端契约或 Journal 中的工具原文，也不额外请求模型。
+
+用 `OPTIONS /current/offloaded` 查询规则和适用范围。`/current/offloaded` 与 `/current/offloads` 的结果不递归卸载。
+
+`C` 为主模型扣除输出和安全预留后的有效输入容量，`R` 为这条结果入窗前的剩余量（最低为 0），`T` 为正常模型可见内容的估算 token 数。按下列顺序判定：
+
+1. 命中大结果黑名单且 `T > R/10` 时优先卸载，`auto.rule=priority_10pct`。
+2. 未命中优先规则时，`R ≥ 0.6C` 保留原结果；`R < 0.6C` 时，所有工具都适用动态规则 `T > R²/(6C)`，命中时 `auto.rule=dynamic`。例如 `C=100000、R=30000、T=2000` 时，结果未超过 3000，但超过动态阈值 1500。
+
+等于某条阈值不触发该条。若连精简回执也不比正常结果省 token，则保留正常结果。回执保留执行事实，`auto` 说明原因、规则、判定时的数值和可用的规则查询入口；有权限时 `detail.uri` 只读同一次执行的快照。见[回执示例](./Page-Agent-09-ARP工具调用.md#读取)。
+
+黑名单按原调用的方法、规范化路由及返回形态匹配，不代表授予访问权限：
+
+| 分组 | 适用范围 |
+| --- | --- |
+| `runs` | GET `/runs`、运行详情、`report`、`debug-snapshot`、应用运行详情；POST 流程或脚本运行且回显 `input`。仅返回受理 ID 的调用不因此入选。 |
+| `entity`、`documents` | 流程（不含校验）、节点、流程组、脚本、计划、页面源、URL 触发器、助手实体及集合；知识 grep、知识与技能多条目录、正文、技能资源。含返回完整实体的创建或更新。 |
+| `catalog`、`source`、`app_data` | GET 节点类型和内置工具目录、应用能力与依赖、草稿及发布版代码/字段/文件（不含文件清单）、插件定义/贡献/编写说明/源文件；GET、PUT 应用数据。 |
+| `browser`、`recording` | GET 标签/下载列表、分页或标记不完整的页面/元素/媒体列表，POST 页面 JavaScript 与 GET 对应交互结果，POST/GET CDP 命令与结果，GET 录制 `view=events/search`。 |
+| `remote`、`local` | GET MCP 工具定义、`/mcp-calls` 列表和详情、连接日志/客户端/工具列表；POST 客户端工具调用及 ARP 转发；POST 工作目录 `read/grep/bash`、剪贴板 `read`、窗口 `list`。MCP 异步受理和实际取数分别判断。 |
+| `plugin`、`utility` | 插件动态能力和注册资源；POST 内置工具的批量、文本/结构化转换、编码解码等变长操作。 |
+| `snapshot`、`contracts`、`error_snapshot` | GET 配置分区/备份及会话 `events/search/export`；OPTIONS 目录、匹配及 MCP 服务、应用、插件、流程、技能契约；附带当前对象或上游响应的错误。受限结果不提供越权回读。 |
+
+源端分页、字段投影、源码与媒体各自的大小约束，以及最终的输入预算和压缩保护仍生效。
+
 ## 权限与并发
 
 授权链为：
@@ -155,6 +209,12 @@ Assistant resourcePolicy
 ```
 
 模型请求不能声明权限。权限不足返回 `403 FORBIDDEN`。
+
+`POST /flows/{flowId}/runs` 要求发起方具备 `runs.execute`。从内置对话、侧边栏、配置中心或定时任务启动的流程（含流程组子流程）以 `flow:<runId>` 执行，启动参数不能指定权限。
+
+- 本地节点预检和执行需 `local.execute`，仍受连接、目录和桌面授权限制。
+- 插件节点、流程脚本和工具调用插件时，使用流程的插件读取、执行权限及该插件已获授权的范围。
+- `runAssistant` 按助手策略调用工具。单节点调试、独立脚本和模型直接调用不继承流程权限。应用与外部 MCP 的授权限制仍有效。
 
 不同入口可用的资源和方法由可信上下文限制，MCP 的调用范围见 [MCP HTTP API](./Page-Agent-11-MCP服务.md#http-api)。
 

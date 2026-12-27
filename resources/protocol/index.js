@@ -143,6 +143,30 @@
     return JSON.parse(JSON.stringify(value));
   }
 
+  function cloneToolData(value) {
+    function copy(item) {
+      if (item === null || typeof item === 'string' || typeof item === 'boolean') return item;
+      if (typeof item === 'number') return Number.isFinite(item) ? item || 0 : null;
+      if (typeof item !== 'object' || typeof item.toJSON === 'function') return undefined;
+      var array = Array.isArray(item);
+      var prototype = Object.getPrototypeOf(item);
+      if (prototype !== null && prototype !== (array ? Array.prototype : Object.prototype)) return undefined;
+      var output = array ? new Array(item.length) : {};
+      var keys = array ? null : Object.keys(item);
+      var length = array ? item.length : keys.length;
+      for (var index = 0; index < length; index++) {
+        var key = array ? index : keys[index];
+        if (key === '__proto__') return undefined;
+        var child = copy(item[key]);
+        if (child === undefined) return undefined;
+        output[key] = child;
+      }
+      return output;
+    }
+    var result = copy(value);
+    return result === undefined ? cloneJson(value) : result;
+  }
+
   function cloneJsonOr(value, fallback) {
     try {
       var cloned = cloneJson(value);
@@ -303,7 +327,7 @@
     var out = {
       uri: canonicalizeUri(value.uri),
       type: nonEmptyString(value.type, 'representation.type'),
-      data: value.data === undefined ? null : cloneJson(value.data),
+      data: value.data === undefined ? null : value.type === 'McpToolResult' ? cloneToolData(value.data) : cloneJson(value.data),
       links: (Array.isArray(value.links) ? value.links : []).map(normalizeLink),
     };
     if (value.etag !== undefined) out.etag = String(value.etag);
@@ -348,10 +372,9 @@
   }
 
   function responseWithTrace(response, trace) {
-    var output = cloneJson(response);
-    output.trace = cloneJson(trace);
-    if (output.error) output.error.trace = cloneJson(trace);
-    return output;
+    response.trace = cloneJson(trace);
+    if (response.error) response.error.trace = cloneJson(trace);
+    return response;
   }
 
   function createErrorResponse(requestId, error, overrides) {
@@ -399,18 +422,8 @@
       var trace = cloneJsonOr(error.trace, undefined);
       if (trace !== undefined) detail.trace = trace;
     }
-    if (error.details !== undefined) {
-      var details = cloneJsonOr(error.details, undefined);
-      if (details !== undefined) detail.details = details;
-    }
-    // `current` is optional. Several precondition resolvers intentionally use
-    // null when they can return an ETag but not a safe resource projection.
-    // Malformed diagnostic metadata must not mask the actionable ARP error.
-    if (error.current !== undefined && error.current !== null) {
-      try { detail.current = normalizeRepresentation(error.current); } catch (_) {}
-    }
     var warnings = Array.isArray(error.warnings) ? cloneJsonOr(error.warnings, []) : [];
-    return createArpResponse({
+    var response = createArpResponse({
       requestId: requestId,
       statusCode: status,
       receipt: receipt,
@@ -418,6 +431,17 @@
       trace: overrides.trace || error.trace,
       warnings: warnings,
     });
+    if (error.details !== undefined) {
+      var details = cloneJsonOr(error.details, undefined);
+      if (details !== undefined) response.error.details = details;
+    }
+    // `current` is optional. Several precondition resolvers intentionally use
+    // null when they can return an ETag but not a safe resource projection.
+    // Malformed diagnostic metadata must not mask the actionable ARP error.
+    if (error.current !== undefined && error.current !== null) {
+      try { response.error.current = normalizeRepresentation(error.current); } catch (_) {}
+    }
+    return response;
   }
 
   function isArpResponse(value) {
@@ -2107,15 +2131,15 @@
             stage: 'idempotency',
           });
         }
-        if (existing.response) return { state: 'replay', response: cloneJson(existing.response), key: key };
-        return { state: 'pending', response: existing.promise.then(cloneJson), key: key };
+        if (existing.responseJson) return { state: 'replay', response: JSON.parse(existing.responseJson), key: key };
+        return { state: 'pending', response: existing.promise.then(JSON.parse), key: key };
       }
       var resolvePending;
       var promise = new Promise(function (resolve) { resolvePending = resolve; });
       var record = {
         signature: String(signature),
         createdAt: Number(ledger.clock()),
-        response: null,
+        responseJson: null,
         promise: promise,
         resolve: resolvePending,
       };
@@ -2126,10 +2150,11 @@
 
   IdempotencyLedger.prototype.complete = function (token, response) {
     if (!token || !token.record) return;
-    var stored = cloneJson(response);
-    token.record.response = stored;
+    var stored = JSON.stringify(response);
+    token.record.responseJson = stored;
     token.record.resolve(stored);
     token.record.resolve = function () {};
+    return stored;
   };
 
   IdempotencyLedger.prototype.cleanup = function () {
@@ -2137,7 +2162,7 @@
     var retention = this.retentionMs;
     var removed = 0;
     this.records.forEach(function (record, key, map) {
-      if (record.response && timestamp - record.createdAt >= retention) {
+      if (record.responseJson && timestamp - record.createdAt >= retention) {
         map.delete(key);
         removed += 1;
       }
@@ -2450,6 +2475,7 @@
     if (!parent || !parent.accepting) throw arpError('RESOURCE_CONFLICT', 'Parent resource operation is no longer executing');
     if (parent.depth >= 32) throw arpError('RESOURCE_CONFLICT', 'Nested resource depth exceeded');
     var context = Object.assign({}, parentContext, { abortSignal: signal || parentContext.abortSignal });
+    delete context.nativeFlowLauncher;
     var operation = parent.queue.then(function () {
       if (context.abortSignal && context.abortSignal.aborted) throw arpError('RESOURCE_CONFLICT', 'Nested resource operation was cancelled', { performed: 'no' });
       return router.dispatch(method, input, context, parent);
@@ -2524,7 +2550,10 @@
     var descriptor;
 
     function finish(response) {
-      if (idempotencyToken) router.idempotencyLedger.complete(idempotencyToken, response);
+      if (idempotencyToken) {
+        var serialized = router.idempotencyLedger.complete(idempotencyToken, response);
+        if (context && context.responseSnapshots instanceof WeakMap) context.responseSnapshots.set(response, serialized);
+      }
       return response;
     }
 

@@ -13,6 +13,7 @@
 
   var PROFILE_VERSION = 10;
   var KHAZIX_WRITER_URI = '/knowledge/builtin_skill_khazix_writer';
+  var UTILITY_METHOD_LABELS = Object.freeze({ GET: '查看工具列表和参数', POST: '执行内置工具' });
   // Keep this order aligned with the Options sidebar. A resource root belongs
   // to the product surface where users configure or inspect that capability.
   var RESOURCE_SECTIONS = Object.freeze([
@@ -22,43 +23,44 @@
     Object.freeze({ id: 'flows', label: '流程', description: '流程、节点类型与校验。' }),
     Object.freeze({ id: 'pages', label: '页面', description: '页面源、当前页面与浏览器资源。' }),
     Object.freeze({ id: 'scripts', label: '脚本', description: '可复用脚本。' }),
-    Object.freeze({ id: 'knowledge', label: '知识', description: '知识库、Skill 与外部 HTTP MCP 工具。' }),
+    Object.freeze({ id: 'knowledge', label: '知识', description: '知识库、技能与外部 HTTP MCP 工具。' }),
     Object.freeze({ id: 'flow-groups', label: '流程组合', description: '流程组定义与运行。' }),
     Object.freeze({ id: 'schedules', label: '定时运行', description: '定时任务。' }),
     Object.freeze({ id: 'url-triggers', label: '触发运行', description: 'URL 自动触发规则。' }),
     Object.freeze({ id: 'logs', label: '流程报告', description: '运行记录、报告与调试证据。' }),
     Object.freeze({ id: 'model-settings', label: '模型配置', description: '模型服务配置与验证。' }),
     Object.freeze({ id: 'mcp', label: '连接配置', description: '插件与本地 MCP Server 的 WebSocket 连接及邮件配置。' }),
-    Object.freeze({ id: 'system-settings', label: '系统配置', description: '系统配置、公开配置分区与 Agent 默认设置。' }),
+    Object.freeze({ id: 'system-settings', label: '系统配置', description: '系统配置、公开配置分区与智能体默认设置。' }),
   ]);
   var RESOURCE_ROOT_METADATA = Object.freeze([
     Object.freeze({ uri: '/apps', section: 'apps', label: '应用', description: '发现、创建和修改应用，读取当前 SDK 授权并执行已授权动作。' }),
+    Object.freeze({ uri: '/utilities', section: 'apps', label: '内置工具', description: '查看工具列表和参数，执行编解码、格式转换、校验等操作。列表中的插件工具需另行授权。', methodLabels: UTILITY_METHOD_LABELS }),
     Object.freeze({ uri: '/plugins', section: 'plugins', label: '插件', description: '所有插件共用此权限；读取、修改、配置和调用无需逐个授权，删除单独控制。' }),
     Object.freeze({ uri: '/conversations', section: 'conversation', label: '对话', description: '管理对话及其持久化状态。' }),
     Object.freeze({ uri: '/assistants', section: 'conversation', label: '助手', description: '管理助手配置。' }),
 
-    Object.freeze({ uri: '/knowledge', section: 'knowledge', label: '知识', description: '知识菜单：查询和管理 Knowledge。' }),
-    Object.freeze({ uri: '/skills', section: 'knowledge', label: 'Skill', description: '知识菜单：读取和管理 Skill 正文及附带资源。' }),
+    Object.freeze({ uri: '/knowledge', section: 'knowledge', label: '知识', description: '查询和管理知识条目。' }),
+    Object.freeze({ uri: '/skills', section: 'knowledge', label: '技能', description: '知识菜单：读取和管理技能正文及附带资源。' }),
     Object.freeze({
       uri: '/mcp-servers', section: 'knowledge', label: 'HTTP MCP 服务器与工具',
       description: '知识菜单：读取外部 HTTP MCP 服务器与工具目录，并创建工具调用。',
       methodDescriptions: Object.freeze({
-        GET: '读取已配置的 HTTP MCP 服务器及已同步的工具 schema。',
+        GET: '读取已配置的 HTTP MCP 服务器及已同步的工具参数定义。',
         POST: '添加或检查 HTTP MCP 服务器、刷新工具目录，或发起工具调用。',
         PATCH: '修改 HTTP MCP 服务器地址、认证或启用状态。',
         DELETE: '删除 HTTP MCP 服务器及其托管的知识条目。',
-        OPTIONS: '内省 HTTP MCP 服务器、工具发现与调用路由。',
+        OPTIONS: '查询 HTTP MCP 服务器、工具发现与调用能力。',
       }),
     }),
     Object.freeze({
       uri: '/mcp-calls', section: 'knowledge', label: 'HTTP MCP 调用结果',
-      description: '知识菜单：读取异步 HTTP MCP 调用结果；调用入口在 /mcp-servers。',
+      description: '知识菜单：读取异步 HTTP MCP 调用结果，调用入口在「HTTP MCP 服务器与工具」。',
       methodDescriptions: Object.freeze({
         GET: '读取已发起的 HTTP MCP 工具调用状态和结果。',
-        OPTIONS: '内省 HTTP MCP 调用结果读取路由。',
+        OPTIONS: '查询 HTTP MCP 调用结果的读取能力。',
       }),
     }),
-    Object.freeze({ uri: '/knowledge-settings', section: 'knowledge', label: '知识设置', description: '知识菜单：管理 Knowledge 行为设置。' }),
+    Object.freeze({ uri: '/knowledge-settings', section: 'knowledge', label: '知识设置', description: '管理知识库行为设置。' }),
 
     Object.freeze({ uri: '/model-services', section: 'model-settings', label: '模型服务', description: '管理和验证模型服务。' }),
 
@@ -80,15 +82,15 @@
     Object.freeze({ uri: '/local', section: 'mcp', label: '本地文件、命令与桌面',
       description: '在连接配置开启后，通过服务端操作文件、执行 Bash，以及调用平台支持的鼠标、键盘、剪贴板、截图、图片定位、应用和窗口能力。',
     }),
-    Object.freeze({ uri: '/flow-groups', section: 'flow-groups', label: '流程组', description: '管理 FlowGroup 并启动流程组运行。' }),
+    Object.freeze({ uri: '/flow-groups', section: 'flow-groups', label: '流程组', description: '管理和运行流程组。' }),
 
-    Object.freeze({ uri: '/flows', section: 'flows', label: '流程', description: '读取、创建和修改 Flow、节点及校验。' }),
-    Object.freeze({ uri: '/node-types', section: 'flows', label: '节点类型', description: '读取节点类型目录与 schema。' }),
+    Object.freeze({ uri: '/flows', section: 'flows', label: '流程', description: '读取、创建、修改和校验流程与节点。' }),
+    Object.freeze({ uri: '/node-types', section: 'flows', label: '节点类型', description: '读取节点类型目录与参数定义。' }),
 
     Object.freeze({ uri: '/pages', section: 'pages', label: '页面源', description: '管理已配置的页面源。' }),
     Object.freeze({ uri: '/page', section: 'pages', label: '当前页面', description: '读取和操作当前网页资源。' }),
     Object.freeze({ uri: '/browser', section: 'pages', label: '浏览器', description: '管理标签页、窗口、下载和浏览器级能力。' }),
-    Object.freeze({ uri: '/recordings', section: 'pages', label: '页面录制', description: '读取已关联到当前对话与 generation 的不可变页面操作录制。' }),
+    Object.freeze({ uri: '/recordings', section: 'pages', label: '页面录制', description: '读取当前对话本轮生成关联的页面操作录制。' }),
 
     Object.freeze({ uri: '/scripts', section: 'scripts', label: '脚本', description: '管理并运行可复用脚本。' }),
     Object.freeze({ uri: '/schedules', section: 'schedules', label: '定时任务', description: '管理定时任务并立即运行。' }),
@@ -97,16 +99,46 @@
     Object.freeze({ uri: '/system-settings', section: 'system-settings', label: '系统配置', description: '管理网页悬浮入口、非模型请求 User-Agent 和浏览器代理。',
     }),
     Object.freeze({ uri: '/config', section: 'system-settings', label: '公开配置', description: '读取允许公开的配置分区。' }),
-    Object.freeze({ uri: '/agent-settings', section: 'system-settings', label: 'Agent 设置', description: '管理 Agent 默认设置。' }),
+    Object.freeze({ uri: '/agent-settings', section: 'system-settings', label: '智能体设置', description: '管理智能体默认设置。' }),
   ]);
+  var PERMISSION_LABELS = Object.freeze({
+    'data.read': '读取本应用数据', 'data.write': '保存本应用数据', 'data.delete': '删除本应用数据', 'actions.run': '运行绑定的流程或脚本',
+    'utilities.read': UTILITY_METHOD_LABELS.GET, 'utilities.execute': UTILITY_METHOD_LABELS.POST, 'local.execute': '操作本地文件、执行命令和控制桌面',
+    'plugins.write': '创建、修改和删除插件', 'plugins.execute': '执行插件',
+    'page.javascript': '执行页面 JavaScript', 'browser.windows.write': '创建、修改和关闭浏览器窗口',
+    'browser.downloads.read': '读取浏览器下载记录', 'browser.downloads.write': '发起浏览器下载', 'browser.debugger': '使用浏览器调试器',
+    read: '读取', write: '创建和修改', delete: '删除', execute: '执行', cancel: '取消运行', call: '调用工具',
+    interact: '页面交互', navigate: '导航', 'tabs.write': '管理标签页', 'nodes.read': '读取节点', 'nodes.write': '修改节点',
+    'nodes.delete': '删除节点', 'report.read': '读取报告', 'debug.read': '读取调试数据', 'trace.read': '读取追踪记录', 'export.read': '导出',
+  });
+  function resourceLabel(uri) {
+    var path = '/' + String(uri).split(/[/?#]/)[1];
+    var entry = RESOURCE_ROOT_METADATA.find(function (item) { return item.uri === path; });
+    return entry ? entry.label : '其他资源';
+  }
+  function permissionLabel(name) {
+    if (typeof name !== 'string') return '其他权限';
+    var operation = name.slice(name.indexOf('.') + 1);
+    if (Object.prototype.hasOwnProperty.call(PERMISSION_LABELS, name)) return PERMISSION_LABELS[name];
+    return Object.prototype.hasOwnProperty.call(PERMISSION_LABELS, operation) ? PERMISSION_LABELS[operation] : '其他权限';
+  }
+  function modulePermissionLabel(name) {
+    if (name === 'utilities.execute') return permissionLabel(name);
+    return resourceLabel('/' + String(name).split('.')[0]) + ' · ' + permissionLabel(name);
+  }
+  function resourceErrorText(error) {
+    var message = String(error && error.message || error || '未知错误');
+    if (!/^DEPENDENCY_/.test(error && error.code)) return message;
+    return message.replace(/(^|\s)(\/[a-z-]+\/[^\s/?#]+)/, function (_match, prefix, uri) { return prefix + resourceLabel(uri); });
+  }
   var INTEGRATION_ROOT_URIS = Object.freeze(['/connections', '/mcp-servers', '/mcp-calls']);
   var RESOURCE_METHODS = Object.freeze([
     Object.freeze({ name: 'GET', label: '读取', description: '读取资源，不产生业务副作用。' }),
-    Object.freeze({ name: 'POST', label: '创建/执行', description: '创建资源、Interaction、Run 或 MCP 调用。' }),
+    Object.freeze({ name: 'POST', label: '创建或执行', description: '创建资源、执行交互、运行任务或调用工具。' }),
     Object.freeze({ name: 'PUT', label: '完整替换', description: '用完整表示创建或替换已知资源。' }),
     Object.freeze({ name: 'PATCH', label: '局部修改', description: '只修改资源的指定部分。' }),
-    Object.freeze({ name: 'DELETE', label: '删除/取消', description: '删除资源或取消活动运行。' }),
-    Object.freeze({ name: 'OPTIONS', label: '内省', description: '查询已授权能力；资源没有可用权限时会被拒绝。' }),
+    Object.freeze({ name: 'DELETE', label: '删除或取消', description: '删除资源或取消活动运行。' }),
+    Object.freeze({ name: 'OPTIONS', label: '查询能力', description: '查询已授权能力；资源没有可用权限时会被拒绝。' }),
   ]);
   var RESOURCE_METHOD_SET = Object.freeze(RESOURCE_METHODS.reduce(function (set, method) {
     set[method.name] = true;
@@ -222,7 +254,7 @@
         });
       });
       methods.OPTIONS = [];
-      return Object.assign({}, metadata[uri] || { uri: uri, label: uri, description: '' }, {
+      return Object.assign({}, metadata[uri] || { uri: uri, label: '其他资源', description: '' }, {
         supportedMethods: Object.keys(methods),
         methodPermissions: methods,
         // Core methods stay enabled without granting optional capabilities such as
@@ -928,6 +960,10 @@
 
   return {
     PROFILE_VERSION: PROFILE_VERSION,
+    resourceLabel: resourceLabel,
+    permissionLabel: permissionLabel,
+    modulePermissionLabel: modulePermissionLabel,
+    resourceErrorText: resourceErrorText,
     installResourcePermissionCatalog: installResourcePermissionCatalog,
     hasResourcePermissionCatalog: hasResourcePermissionCatalog,
     create: create,

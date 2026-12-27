@@ -180,7 +180,7 @@
     }
 
     function errorText(error) {
-      return String(error && error.message ? error.message : (error || '未知错误'));
+      return root.ConversationProfileSchema.resourceErrorText(error);
     }
 
     function resourceEnvelopeData(envelope, label) {
@@ -317,12 +317,12 @@
       { id: 'urlTriggers', label: 'URL 触发运行', configSection: 'urlTriggers' },
     ];
     var BACKUP_MODULE_DEFS = [
-      { id: 'apps', label: '应用', note: '当前草稿、发布内容、主题资源和可选业务数据；不包含 SDK 授权' },
+      { id: 'apps', label: '应用', note: '当前草稿、发布内容、主题资源、SDK 权限和可选业务数据' },
       { id: 'plugins', label: '插件', note: '全部源码、入口、配置和权限声明；导入后停用，内置源码导入为自建副本，不含运行数据和话题关联' },
       { id: 'conversations', label: '对话', note: 'JSON 备份保存图片引用；含媒体的完整迁移请在对话页使用 ZIP 导出' },
       { id: 'assistants', label: '助手' },
       { id: 'knowledge', label: '知识' },
-      { id: 'skills', label: 'Skill' },
+      { id: 'skills', label: '技能' },
       { id: 'mcpServers', label: 'HTTP MCP 服务器', note: '包含 Bearer Token 与自定义 Header 原值' },
       { id: 'modelSettings', label: '模型配置', note: 'API Key、Header 值等密钥不会导出' },
       { id: 'mcpSettings', label: 'MCP 服务器' },
@@ -614,7 +614,7 @@
         var nextQuery = Object.assign({ limit: 100 }, query || {});
         if (cursor) nextQuery.cursor = String(cursor);
         return resourceClient.get(uri, { query: nextQuery }).then(function (envelope) {
-          var data = resourceEnvelopeData(envelope, uri);
+          var data = resourceEnvelopeData(envelope, root.ConversationProfileSchema.resourceLabel(uri));
           if (Array.isArray(data.items)) items = items.concat(data.items.map(function (item) { return safeClone(item); }));
           var nextCursor = String(data.nextCursor || '');
           if (!nextCursor || hasOwn(seenCursors, nextCursor)) return items;
@@ -1036,7 +1036,10 @@
     }
 
     function backupItemMeta(moduleId, id, item, pkg) {
-      if (moduleId === 'apps') return Object.values(item.slots || {}).map(function (code) { return 'SDK: ' + code.capabilities.join(', ') + '；自定义行为: ' + (code.customBehavior.join('；') || '无'); }).join(' | ');
+      if (moduleId === 'apps') return Object.keys(item.slots || {}).map(function (slot) {
+        var code = item.slots[slot], abilities = code.capabilities.map(root.ConversationProfileSchema.permissionLabel);
+        return (slot === 'draft' ? '草稿' : '发布版') + '声明：' + (abilities.join('、') || '无') + (code.customBehavior.length ? '，自定义行为：' + code.customBehavior.join('、') : '');
+      }).join(' | ');
       if (moduleId === 'mcpSettings') return [item && item.enabled === true ? '已启用' : '已停用', item && item.url || ''].filter(Boolean).join(' · ');
       item = item || {};
       if (moduleId === 'plugins') return (Object.keys(item.files || {}).length + ' 个源码文件 · 导入后停用') + (item.description ? ' · ' + item.description : '');
@@ -1109,7 +1112,7 @@
         var module = modules[def.id];
         var count = backupModuleItemList(def.id, module).length;
         var enabled = backupModuleHasData(def.id, module);
-        var note = def.note || (module && module.source) || '';
+        var note = def.note;
         return '<label class="backup-module-row' + (enabled ? '' : ' disabled') + '">'
           + '<input type="checkbox" data-export-backup-module="' + esc(def.id) + '"' + (enabled ? ' checked' : ' disabled') + '>'
           + '<span class="backup-module-main"><b>' + esc(def.label) + '</b>'
@@ -1120,7 +1123,7 @@
       }).join('');
       $('#drawer-title').textContent = '一键导出所有数据';
       $('#drawer-content').innerHTML =
-        '<details class="reference-panel drawer-guide"><summary>备份导出说明</summary><div class="drawer-guide-content"><p><b>导出范围：</b>按模块选择，应用依赖自动包含；不含 SDK 授权、模型密钥和授权类请求头。</p></div></details>'
+        '<details class="reference-panel drawer-guide"><summary>备份导出说明</summary><div class="drawer-guide-content"><p><b>导出范围：</b>按模块选择，应用依赖自动包含。模型密钥不会导出。</p></div></details>'
         + '<section class="drawer-section"><h4>导出范围</h4><div class="form-row"><label class="switch-label"><input id="backup-app-data" type="checkbox" checked><span class="switch-slider"></span><span class="switch-text">包含应用业务数据</span></label></div>'
         + '<div class="backup-toolbar">'
         + '<button class="btn-small" data-action="select-all-export-backup">全选</button>'
@@ -1147,7 +1150,7 @@
         renderExportBackupDrawer(modules);
       }).catch(function (err) {
         if (destroyed) return;
-        toast('读取备份数据失败: ' + (err && err.message ? err.message : String(err)), true);
+        toast('读取备份数据失败: ' + errorText(err), true);
         closeDrawer();
       });
       return { ok: true };
@@ -1307,8 +1310,7 @@
         return '<details class="backup-module-card" open>'
           + '<summary><label class="backup-module-summary">'
           + '<input type="checkbox" data-import-backup-module="' + esc(moduleId) + '"' + (enabled ? '' : ' disabled') + '>'
-          + '<span><b>' + esc(def.label || module.label || moduleId) + '</b>'
-          + '<small>' + esc((module && module.source) || '') + '</small></span>'
+          + '<span><b>' + esc(def.label) + '</b></span>'
           + '<em>' + (enabled ? (items.length || 1) + ' 项' + (moduleId === 'apps' ? '' : ' · ' + backupSizeLabel(module)) : '无数据') + '</em>'
           + '</label></summary>'
           + itemHtml
@@ -1329,7 +1331,7 @@
         + '</div>'
         + '<div class="backup-module-list" id="backup-import-list">' + rows + '</div></section>';
       if (pkg.modules.apps) {
-        var capabilityLabels = { 'data.read': '读取本应用数据', 'data.write': '保存本应用数据', 'data.delete': '删除本应用数据', 'actions.run': '运行绑定的流程或脚本' };
+        var labels = root.ConversationProfileSchema;
         var scopes = Object.keys(pkg.modules.apps.items).map(function (id) {
           var item = pkg.modules.apps.items[id];
           var permissions = item.permissions, sdkEnabled = permissions && permissions.enabled === true;
@@ -1340,11 +1342,11 @@
             + '<label><input type="checkbox" data-app-import-sdk="' + esc(id) + '"' + (sdkEnabled ? ' checked' : ' disabled') + '>允许 SDK 调用' + (sdkEnabled ? '' : '（未开启）') + '</label></div>'
             + '<div class="backup-app-permission-group"><h5>应用数据与绑定动作范围</h5>' + root.AppContract.CAPABILITIES.map(function (capability) {
               var enabled = (item.generationScope || []).indexOf(capability) !== -1;
-              return '<label title="' + esc(capability) + '"><input type="checkbox" data-app-import-scope="' + esc(id) + '" value="' + esc(capability) + '"' + (enabled ? ' checked' : ' disabled') + '>' + esc(capabilityLabels[capability]) + '</label>';
+              return '<label><input type="checkbox" data-app-import-scope="' + esc(id) + '" value="' + esc(capability) + '"' + (enabled ? ' checked' : ' disabled') + '>' + esc(labels.permissionLabel(capability)) + '</label>';
             }).join('') + '</div>'
             + '<details class="backup-app-resource-permissions"><summary>扩展模块权限（' + resources.length + ' 项）</summary><div class="backup-app-permission-group">'
             + (resources.length ? resources.map(function (name) {
-              return '<label><input type="checkbox" data-app-import-resource="' + esc(id) + '" value="' + esc(name) + '" checked>' + esc(name) + '</label>';
+              return '<label><input type="checkbox" data-app-import-resource="' + esc(id) + '" value="' + esc(name) + '" checked>' + esc(labels.modulePermissionLabel(name)) + '</label>';
             }).join('') : '<p class="form-help">备份中没有已开启的模块权限。</p>') + '</div></details></fieldset>';
         }).join('');
         $('#drawer-content').insertAdjacentHTML('beforeend', '<section class="drawer-section"><h4>应用权限</h4><p class="form-help">以下勾选项是应用在导出时已经开启的权限，默认保留，可取消勾选关闭。SDK 总开关关闭时，其他权限不会生效。</p>' + scopes + '</section>');
@@ -1913,6 +1915,7 @@
       setOwn(body, 'protocol', protocol);
       [
         'name', 'baseUrl', 'model', 'visionModel', 'summaryModel', 'userAgent',
+        'summaryMaxContextTokens', 'summaryMaxOutputTokens',
         'maxContextTokens', 'autoCompactTokenLimit', 'reasoningEffort', 'requestTimeoutMs',
         'maxRetries', 'maxRetryDelayMs', 'contextCompression',
       ].forEach(function (key) {
@@ -2888,7 +2891,7 @@
       }
       if (action === 'confirm-export-backup') {
         if (event) event.stopPropagation();
-        exportSelectedBackup().catch(function (error) { toast('导出失败: ' + error.message, true); });
+        exportSelectedBackup().catch(function (error) { toast('导出失败: ' + errorText(error), true); });
         return true;
       }
       if (action === 'select-all-import-backup' || action === 'clear-import-backup') {

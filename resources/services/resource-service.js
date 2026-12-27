@@ -1012,6 +1012,8 @@
       runOptions.assistantInvocationKind = isRunAssistantInvocation(context) ? 'runAssistant' : '';
       delete runOptions.localCallerContext;
       if (context) runOptions.localCallerContext = {
+        nativeFlowLauncher: context.nativeFlowLauncher === true && !context.sourceConnectionId && !context.appAuthorization
+          && !context.appResourceSession && !context.appSession && !context.pluginId,
         sourceConnectionId: context.sourceConnectionId, sourcePrincipal: context.sourcePrincipal,
         parentRequest: context.parentRequest || null, actorId: context.actorId, runTabMode: context.runTabMode,
         ...(Array.isArray(context.permissionScope) ? { permissionScope: context.permissionScope } : {}),

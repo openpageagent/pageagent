@@ -18,12 +18,12 @@ function createConfigApi(server) {
         websocket: { listening: !!server.wsServer.address(), address: server.wsServer.address(), sockets: server.sockets.size },
         clients: pairings.map(pairing => {
           const live = server.clients.get(pairing.clientId);
-          return { ...pairing, name: live?.clientInfo?.clientName || pairing.clientName || pairing.clientId,
+          return { ...pairing, type: 'extension', transport: 'websocket', name: live?.clientInfo?.clientName || pairing.clientName || pairing.clientId,
             state: live?.state || 'offline', address: live?.address, connectedAt: live?.connectedAt,
             lastSeenAt: live?.lastSeenAt, version: live?.clientInfo?.version,
             bufferedBytes: live?.socket.bufferedAmount || 0,
             pending: server.requestBroker.countForClient(pairing.clientId) };
-        }),
+        }).concat(server.httpMcpClients.list()),
         sessions: [...server.httpHandler.sessions.values()].map(session => ({ id: session.id,
           name: session.clientInfo?.name || 'MCP 客户端', version: session.clientInfo?.version,
           address: session.address, state: session.state, createdAt: session.createdAt, lastSeenAt: session.touched,
@@ -33,6 +33,28 @@ function createConfigApi(server) {
           forwards: server.requestBroker.pendingRequests.size, http: server.httpHandler.active,
           audit: { available: server.audit.available, pending: server.audit.pending, bytes: server.audit.bytes } },
         tokenManagedByEnvironment: server.httpTokenManagedByEnvironment };
+    } else if (req.method === 'GET' && route === 'directories') {
+      value = server.directoryGrants.settings();
+    } else if (req.method === 'POST' && ['directories', 'directories/remove'].includes(route)) {
+      if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || ''))) throw arp.arpError('UNSUPPORTED_MEDIA_TYPE', '请求体必须为 application/json');
+      const input = await helpers.readBody(req, helpers.signal, 1048576);
+      helpers.signal.throwIfAborted();
+      const context = { requestId: randomUUID(), transportSessionId: randomUUID(), operation: 'config.' + route,
+        principal: { transport: 'http', id: 'http:operator' }, parameters: input };
+      await server.audit.write('execution.intent', context);
+      value = await server.directoryGrants.save(input, route.endsWith('/remove'));
+      value.auditRecorded = await server.audit.bestEffort('grants.changed', { ...context, receipt: { performed: 'yes' } });
+    } else if (req.method === 'GET' && route === 'http-clients') {
+      value = server.httpMcpClients.settings();
+    } else if (req.method === 'POST' && ['http-clients', 'http-clients/remove', 'http-clients/reconnect'].includes(route)) {
+      if (!/^application\/json(?:\s*;|$)/i.test(String(req.headers['content-type'] || ''))) throw arp.arpError('UNSUPPORTED_MEDIA_TYPE', '请求体必须为 application/json');
+      const input = await helpers.readBody(req, helpers.signal, 1048576);
+      helpers.signal.throwIfAborted();
+      const context = { requestId: randomUUID(), transportSessionId: randomUUID(), operation: 'config.' + route,
+        principal: { transport: 'http', id: 'http:operator' } };
+      await server.audit.write('execution.intent', context);
+      value = route.endsWith('/reconnect') ? await server.httpMcpClients.reconnect(input) : await server.httpMcpClients.save(input, route.endsWith('/remove'));
+      value.auditRecorded = await server.audit.bestEffort('execution.finished', { ...context, receipt: { performed: 'yes' } });
     } else if (req.method === 'GET' && route === 'connections') {
       value = { items: server.connectionLogs.slice() };
     } else if (req.method === 'GET' && route === 'audit') {

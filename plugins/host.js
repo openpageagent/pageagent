@@ -2,6 +2,7 @@
 (function (root) {
   'use strict';
   var arp = root.AgentResourceProtocol;
+  var contributedResources = new WeakSet();
   function copy(value) { return JSON.parse(JSON.stringify(value)); }
   function id(value) {
     if (typeof value !== 'string' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value)) throw new TypeError('插件及能力 ID 必须为小写英文、数字和单横线');
@@ -145,7 +146,10 @@
               idempotencyKey: req.idempotencyKey,
               // Nested operations retain the application's/assistant's authorization.
               arp: function (method, input, signal) { return runtime.dispatchNested(method, input, context, signal ? AbortSignal.any([controller.signal, signal]) : controller.signal); },
-              serverArp: function (connectionId, method, input) { return serverRequest(connectionId, method, input, callContext, item.permissionScope); },
+              serverArp: function (connectionId, method, input) {
+                controller.signal.throwIfAborted();
+                return serverRequest(connectionId, method, input, callContext, item.permissionScope);
+              },
             });
             controller.signal.throwIfAborted();
             return { statusCode: 200, primary: { uri: req.uri, type: 'PluginResult', data: { value: value === undefined ? null : value } },
@@ -203,6 +207,7 @@
     defineExtensionPoint('resource', function (owner, adapter) {
       if (adapter.root === 'plugins' || adapter.root.startsWith('plugin-')) throw new Error('此资源根路径由插件宿主管理');
       runtime.registry.register(adapter); runtime.adapters[adapter.root] = adapter; changed();
+      contributedResources.add(adapter);
       return function () {
         if (runtime.registry.getAdapter(adapter.root) !== adapter) return;
         runtime.registry.unregister(adapter.root); delete runtime.adapters[adapter.root]; changed();
@@ -320,6 +325,9 @@
     async function call(owner, name, input, context) {
       var item = capabilities.get(id(owner) + '.' + id(name));
       if (!item || !item.active) fail('插件能力不存在或未启用: ' + owner + '/' + name);
+      if (context && context.nativeFlow) {
+        context = Object.assign({}, context, { permissionScope: ['plugins.execute'].concat(item.permissionScope || []) });
+      }
       var response = await request(owner, 'POST', { uri: item.uri, body: input === undefined ? {} : input, idempotencyKey: crypto.randomUUID() }, context);
       return unwrap(response).value;
     }
@@ -337,5 +345,6 @@
       },
     };
   }
-  root.PageAgentPluginHost = Object.freeze({ create: create, id: id });
+  root.PageAgentPluginHost = Object.freeze({ create: create, id: id,
+    isContributedResource: function (adapter) { return contributedResources.has(adapter); } });
 })(globalThis);

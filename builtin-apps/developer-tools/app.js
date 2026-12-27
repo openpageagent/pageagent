@@ -2,6 +2,9 @@ import { createCrontabView } from './crontab.js';
 import { createToolViews } from './views.js';
 import { copyText, notify } from './feedback.js';
 import { receiveToolInput } from './tool-input.js';
+import { createBase64Input } from './base64-input.js';
+import { fileBlob, showDecodedFile } from './tool-result.js';
+import { createPluginForm, pluginTabs, pluginResult } from './plugin-form.js';
 import { createDragPreview } from './drag-preview.js';
 import './sort-layout.js';
 
@@ -30,26 +33,33 @@ const featureOperations = {
   aes: ['encrypt', 'decrypt'], des: ['encrypt', 'decrypt'], tripleDes: ['encrypt', 'decrypt'], rc4: ['encrypt', 'decrypt'], rabbit: ['encrypt', 'decrypt'],
   sm2: ['encrypt', 'decrypt', 'sign', 'verify'], sm4: ['encrypt', 'decrypt'], rsa: ['encrypt', 'decrypt'],
   base64: ['encode', 'decode'], base64Image: ['encode', 'decode'], url: ['encode', 'decode'], unicode: ['encode', 'decode'],
-  hexString: ['encode', 'decode'], gzip: ['encode', 'decode'], punycode: ['encode', 'decode'], qrCode: ['generate', 'parse'], ipcalc: ['ipv4', 'ipv6']
+  hexString: ['encode', 'decode'], gzip: ['encode', 'decode'], punycode: ['encode', 'decode'], qrCode: ['generate', 'parse'], ipcalc: ['ipv4', 'ipv6'],
+  backslash: ['escape', 'unescape'], ulid: ['generate', 'decode', 'format'], regex: ['match', 'replace', 'split', 'inspect']
 };
 const liveTools = new Set(['hash', 'hmac', 'aes', 'des', 'tripleDes', 'rc4', 'rabbit', 'sm2', 'sm4', 'rsa', 'base64', 'base64Image', 'url', 'unicode', 'hexString', 'html', 'gzip', 'punycode', 'pinyin', 'serialize', 'regex', 'diffs', 'binary', 'jwt', 'asn1', 'dataValidation', 'qrCode', 'barcode', 'urlParse', 'httpSnippet', 'dockerCompose', 'sqlFillParameter', 'variableConversion', 'svgToCss', 'htmlToJsx', 'markdown', 'stringInspect', 'certificate']);
 const actionTools = new Set(['json', 'code', 'text', 'sign', 'bcrypt']);
 const cryptoTools = new Set(['aes', 'des', 'tripleDes', 'rc4', 'rabbit']);
 const defaultDigests = id => id === 'hash' ? ['MD5', 'SHA1', 'SHA256', 'SHA512', 'SM3'] : ['MD5', 'SHA1', 'SHA256', 'SHA512', 'SM3', 'RIPEMD160'];
+const minifiable = ['javascript', 'json', 'css', 'html', 'xml', 'less', 'scss', 'erb'];
 
 function visibleFields(tool, operation, value) {
   let keys = Object.keys(tool.fields);
   const only = list => keys.filter(key => list.includes(key));
   switch (tool.id) {
-    case 'hash': return value('salted') && value('inputEncoding') === 'utf8' ? keys : keys.filter(key => !['salt', 'expression'].includes(key));
+    case 'hash': return operation === 'all' ? only(['inputEncoding', 'uppercase', 'algorithm']) : value('salted') && value('inputEncoding') === 'utf8' ? keys : keys.filter(key => !['salt', 'expression'].includes(key));
     case 'httpSnippet': return value('from') === 'har' ? keys : keys.filter(key => key !== 'entry');
     case 'base64': return only(operation === 'encode' ? ['inputEncoding', 'urlSafe'] : ['outputEncoding']);
+    case 'base64Image': return operation === 'encode' ? keys : [];
+    case 'url': return operation === 'encode' && value('component') ? keys : only(['component']);
+    case 'code': return only(['language', ...(value('language') === 'java' ? [] : ['indent']), ...(value('language') === 'sql' ? ['dialect', 'keywordCase'] : [])]);
+    case 'serialize': return only(['from', 'to', ...(['json', 'phpObject'].includes(value('to')) ? ['indent'] : []), ...([value('from'), value('to')].includes('csv') ? ['delimiter'] : []), ...(value('to') === 'csv' ? ['flatten'] : [])]);
+    case 'randomRecipe': return keys.filter(key => key !== 'colors');
     case 'hexString': return only(operation === 'encode' ? ['inputEncoding', 'uppercase', 'separator'] : ['separator', 'outputEncoding']);
     case 'json': return only(operation === 'toCode' ? ['language', 'name'] : operation === 'schema' ? ['schema'] : ['jsonpath', 'jmespath'].includes(operation) ? ['expression'] : []);
     case 'time': return only({ timestamp: ['unit'], now: ['unit'], timezone: ['zone'], add: ['amount', 'interval'], difference: ['other'] }[operation] || []);
-    case 'uuid': return only(operation === 'validate' ? [] : ['v3', 'v5'].includes(operation) ? ['count', 'namespace', 'outputFormat'] : ['count', 'outputFormat']);
-    case 'ulid': return only(operation === 'decode' ? [] : ['count', 'uppercase', 'outputFormat']);
-    case 'regex': return only(['expression', 'flags', 'replacement']);
+    case 'uuid': return only(['v3', 'v5'].includes(operation) ? ['namespace', 'outputFormat'] : ['count', 'outputFormat']);
+    case 'ulid': return operation === 'generate' ? keys : only(operation === 'format' ? ['uppercase', 'outputFormat'] : []);
+    case 'regex': return only(['expression', 'flags', ...(operation === 'replace' ? ['replacement'] : operation === 'inspect' ? ['template'] : [])]);
     case 'text': return only(operation === 'sort' ? ['descending'] : []);
     case 'qrCode': return operation === 'parse' ? only(['inputEncoding']) : keys.filter(key => !['cellSize', 'imageFormat'].includes(key));
     case 'crontab': return only(operation === 'describe' ? [] : ['count', 'zone', 'start']);
@@ -59,8 +69,7 @@ function visibleFields(tool, operation, value) {
     case 'sign':
       keys = only(operation === 'keypair' ? ['algorithm', 'curve'] : operation === 'verify' ? ['algorithm', 'key', 'signature', 'curve'] : ['algorithm', 'key', 'curve']);
       return value('algorithm').includes('ECDSA') ? keys : keys.filter(key => key !== 'curve');
-    case 'aes': case 'des': case 'tripleDes': return value('type') === 'simple' ? only(['type', 'key', 'inputEncoding', 'outputEncoding']) : keys.filter(key => key !== 'keyEncoding');
-    case 'sqlFillParameter': return only(['parameters']);
+    case 'aes': case 'des': case 'tripleDes': return value('type') === 'simple' ? only(['type', 'key', 'inputEncoding', 'outputEncoding']) : keys.filter(key => value('keyEncoding') !== 'hex' || !['keySize', 'fill'].includes(key));
     case 'rc4': case 'rabbit': return only(['key', 'inputEncoding', 'outputEncoding']);
     case 'unicode': return operation === 'decode' ? only(['style']) : keys;
     default: return keys;
@@ -71,7 +80,7 @@ function inputKind(tool, operation) {
   if (operation === 'keypair' || tool === 'ascii' && operation === 'table' || tool === 'time' && operation === 'now'
     || ['randomString', 'randomRecipe', 'loremIpsum'].includes(tool) || tool === 'ulid' && operation === 'generate'
     || tool === 'uuid' && ['v1', 'v4', 'v6', 'v7'].includes(operation)) return 'none';
-  if (['time', 'crontab', 'radix', 'unit', 'color', 'barcode', 'ipcalc', 'zhNumber', 'uuid', 'ulid'].includes(tool)) return 'line';
+  if (['time', 'crontab', 'radix', 'unit', 'color', 'barcode', 'ipcalc', 'zhNumber', 'uuid'].includes(tool) || tool === 'ulid' && operation === 'decode') return 'line';
   return 'editor';
 }
 
@@ -99,8 +108,20 @@ export async function mountDeveloperTools() {
   let keyDrafts = { public: '', private: '' };
   let result = null, hasResult = false, previewUrl = null, busy = false, revision = 0, loading = false, closed = false;
   let autoTimer = null, autoPending = false;
-  let icons;
+  let icons, pluginForm, catalogError = '', disconnected = false, syncing = false, reloadPending = false, pluginsChanged = false, allowed = false;
+  const grantText = document.createElement('span'), retry = document.createElement('button');
+  retry.type = 'button'; retry.textContent = '重试';
+  const grantLink = $('permissions').cloneNode(true); grantLink.removeAttribute('id');
+  $('grant').replaceChildren(grantText, grantLink, retry);
+  $('tool-panel').before($('grant'));
+  retry.addEventListener('click', async () => {
+    retry.disabled = true;
+    try { await PageAgent.refresh(); }
+    catch (error) { message(error.message, true); }
+    finally { retry.disabled = false; }
+  });
   let uuidRaw = '';
+  let loremText = '';
   let qrSection = 'common';
   let qrHex = null;
   const qrDrafts = new Map();
@@ -118,15 +139,40 @@ export async function mountDeveloperTools() {
   const views = createToolViews(viewContainer, { request, permitted: () => !closed && permitted(), message, createIcon: name => icons.create(name) });
   const actionChoices = document.createElement('span'); actionChoices.id = 'tool-actions'; actionChoices.className = 'tool-actions'; $('run').before(actionChoices);
   const inputOptions = document.createElement('div'), outputOptions = document.createElement('div');
+  const base64Input = createBase64Input($('input'), () => selected?.id === 'base64' && !closed, (status, error) => {
+    inputChanged();
+    if (status) message(status, error);
+  });
+  const base64File = document.createElement('input'), openBase64 = document.createElement('button');
+  base64File.type = 'file'; base64File.hidden = true;
+  openBase64.type = 'button'; openBase64.hidden = true; openBase64.textContent = '打开 Base64 文件';
+  openBase64.addEventListener('click', () => base64File.click());
+  base64File.addEventListener('change', () => {
+    const file = base64File.files[0]; base64File.value = '';
+    if (file && selected?.id === 'base64' && operation === 'decode' && !closed) base64Input.read(file);
+  });
+  $('input-panel').querySelector('.section-title').append(openBase64, base64File);
   inputOptions.className = outputOptions.className = 'editor-options';
   $('input-panel').append(inputOptions); $('output-panel').append(outputOptions);
+  const reverse = document.createElement('button'); reverse.type = 'button'; reverse.textContent = '反向转换'; reverse.hidden = true;
+  $('output-panel').querySelector('.section-title').append(reverse);
+  reverse.addEventListener('click', () => {
+    const text = $('output').value;
+    if (selected.id === 'base64' && operation === 'encode' && text.length > 65536) {
+      selectOperation('decode'); base64Input.load(text); return;
+    }
+    if (text.length > 65536) { message('结果超过 65536 字符，请复制所需部分', true); return; }
+    selectOperation(selected.operations.find(item => item !== operation));
+    primary().value = text; inputChanged(); primary().focus();
+    if (selected.id === 'backslash') void execute();
+  });
   // Reserve the actual wrapped footer height inside Monaco, keeping both editor borders aligned.
   const optionResize = new ResizeObserver(entries => {
     for (const entry of entries) toolbox.style.setProperty(entry.target === inputOptions ? '--input-options-height' : '--output-options-height', entry.target.offsetHeight + 'px');
   });
   optionResize.observe(inputOptions); optionResize.observe(outputOptions);
   const categoryTools = new Map(), toolOperations = new Map();
-  const operationLabel = value => selected?.id === 'httpSnippet' ? ({ curl: 'cURL', fetch: 'JavaScript / fetch', python: 'Python / requests', go: 'Go', java: 'Java' }[value] || value) : selected?.id === 'variableConversion' && value === 'words' ? '空格分词' : labels[value] || value;
+  const operationLabel = value => selected?.id === 'httpSnippet' ? ({ curl: 'cURL', fetch: 'JavaScript / fetch', python: 'Python / requests', go: 'Go', java: 'Java' }[value] || value) : selected?.id === 'variableConversion' ? ({ words: '空格分词', dot: 'dot.case', path: 'path/case', title: 'Title Case', sentence: 'Sentence case', train: 'Train-Case', swap: '大小写互换' }[value] || labels[value]) : labels[value] || value;
   const categoryItems = id => (id === 'common' ? common : categories.find(item => item.id === id).tools).map(id => tools.find(tool => tool.id === id)).filter(Boolean);
   const fieldValue = key => { const field = fields.get(key); return field?.spec.type === 'boolean' ? field.control.checked : field?.control.value; };
   const primary = () => selected?.id === 'html' && operation === 'decode' ? $('output') : $('input-panel').dataset.kind === 'line' ? $('input-line') : $('input');
@@ -136,8 +182,9 @@ export async function mountDeveloperTools() {
   const autoGenerate = () => selected?.id === 'uuid' || selected?.id === 'ulid' && operation === 'generate';
   function message(text, error = false) { $('status').textContent = text; $('status').className = error ? 'status-error' : 'status-pending'; }
   function clearPreview() {
+    reverse.hidden = true;
     if (previewUrl) URL.revokeObjectURL(previewUrl);
-    previewUrl = null; $('preview').replaceChildren(); $('download-file')?.remove();
+    previewUrl = null; $('preview').replaceChildren(); $('preview').hidden = false; $('download-file')?.remove(); $('plugin-actions')?.remove();
   }
   function renderResultFields(entries, columns = 'one') {
     const container = $('result-fields'), existing = [...container.children];
@@ -166,6 +213,7 @@ export async function mountDeveloperTools() {
   }
   function invalidateResult() {
     clearTimeout(autoTimer); autoPending = false;
+    if (!selected || closed) base64Input.clear();
     uuidRaw = ''; qrHex = null;
     revision++; result = null; hasResult = false; clearPreview();
     (selected?.id === 'html' && operation === 'decode' ? $('input') : $('output')).value = '';
@@ -175,21 +223,21 @@ export async function mountDeveloperTools() {
     if (['bcrypt', 'sign'].includes(selected?.id)) { const button = actionChoices.querySelector('[data-operation=verify]'); if (button) button.textContent = '验证'; }
   }
   function scheduleAuto() {
-    if (views.supports(selected?.id) || selected?.id === 'diffs') return;
-    if (!selected || closed || !permitted() || !autoGenerate() && (!liveTools.has(selected.id) || primary().value === '' && selected.id !== 'barcode' && !(selected.id === 'diffs' && fieldValue('other') !== ''))) return;
-    if ((cryptoTools.has(selected.id) || ['hmac', 'sm2', 'sm4', 'rsa'].includes(selected.id)) && !fieldValue('key')) return;
-    if (selected.id === 'sm2' && operation === 'verify' && !fieldValue('signature')) return;
-    if (selected.id === 'regex' && !fieldValue('expression')) return;
+    if (selected?.pluginId || views.supports(selected?.id) || selected?.id === 'diffs') return;
+    if (base64Input.length && operation !== 'decode') { message('编码最多 65,536 字符，已保留输入，请选择解码'); return; }
+    if (!selected || closed || !permitted() || !autoGenerate() && (!liveTools.has(selected.id) || !base64Input.length && primary().value === '' && selected.id !== 'barcode')) return;
+    if (selected.id === 'uuid' && ['v3', 'v5'].includes(operation) && !primary().value) { message('请输入名称'); return; }
+    if ((cryptoTools.has(selected.id) || ['hmac', 'sm2', 'sm4', 'rsa'].includes(selected.id)) && !fieldValue('key')) { message('请填写密钥'); return; }
+    if (selected.id === 'sm2' && operation === 'verify' && !fieldValue('signature')) { message('请填写待验证的签名'); return; }
+    if (selected.id === 'regex' && !fieldValue('expression')) { message('请输入正则表达式'); return; }
     clearTimeout(autoTimer);
     autoTimer = setTimeout(() => { autoPending = true; if (!busy) void execute(); }, 180);
   }
   function inputChanged() {
-    if (selected?.id === 'regex') {
-      const deleting = $('regex-delete').checked;
-      operation = deleting || fieldValue('replacement') !== '' ? 'replace' : 'match';
-      fields.get('replacement').control.disabled = deleting;
-    }
+    if (selected?.id === 'loremIpsum') { revision++; message('选项将在下次生成时生效'); return; }
+    if (selected?.id === 'hash') operation = fieldValue('algorithm') === 'family' ? 'all' : 'digest';
     invalidateResult();
+    if (selected?.id === 'base64') controls();
     message(''); scheduleAuto();
   }
   async function request(method, uri, body) {
@@ -200,34 +248,61 @@ export async function mountDeveloperTools() {
     if (!response.primary) throw new Error('未收到工具结果');
     return response.primary.data;
   }
-  function permitted() {
+  function missing(required) {
     const permissions = PageAgent.state?.permissions;
-    const required = selected?.pluginId ? ['utilities.read', ...selected.permissions] : ['utilities.read', 'utilities.execute'];
-    return permissions?.enabled && required.every(name => permissions.resources.includes(name));
+    if (!permissions || !required.length) return [];
+    return [...(permissions.enabled ? [] : ['SDK']), ...required.filter(name => !(name.startsWith('data.') ? permissions.generationScope : permissions.resources).includes(name))];
+  }
+  function requiredPermissions() {
+    if (!selected) return tools.length ? [] : ['utilities.read'];
+    return selected.pluginId ? selected.permissions : ['utilities.execute'];
+  }
+  function permitted() {
+    return selected?.id === 'diffs' || !disconnected && !syncing && !!PageAgent.state?.permissions && !missing(requiredPermissions()).length;
   }
   function controls() {
-    $('permissions').href = PageAgent.state?.links?.permissions || '/options/options.html?section=apps';
-    $('grant').hidden = !!permitted();
+    if (!syncing && !disconnected) allowed = permitted();
+    const denied = selected?.id === 'diffs' ? [] : missing(requiredPermissions());
+    $('grant').hidden = closed || syncing || selected?.id === 'diffs' || !disconnected && !catalogError && !denied.length;
+    $('permissions').href = PageAgent.state?.links.permissions || '/options/options.html?section=apps';
+    grantLink.hidden = disconnected || !denied.length;
+    grantLink.href = $('permissions').href + '&focusPermission=' + encodeURIComponent(denied.filter(name => name !== 'SDK').join(','));
+    grantLink.textContent = '去设置';
+    const names = { SDK: 'SDK', 'utilities.read': '查看工具列表和参数', 'utilities.execute': '执行内置工具', 'plugins.execute': '执行插件' };
+    grantText.textContent = disconnected ? '应用连接已断开' : denied.length ? '请开启「' + [...new Set(denied.map(name => names[name] || '所需模块权限'))].join('」、「') + '」并保存权限' : catalogError;
+    retry.hidden = !disconnected && !catalogError;
+    $('tool-content').setAttribute('aria-busy', String(busy));
     $('run').disabled = busy || !selected || !permitted() || closed;
+    openBase64.hidden = selected?.id !== 'base64' || operation !== 'decode';
+    openBase64.disabled = closed;
+    if (selected?.id === 'base64') {
+      $('input').hidden = !!base64Input.length || !!$('file-panel');
+      fields.get('outputEncoding').control.disabled = operation !== 'decode' || !!base64Input.length;
+      if (base64Input.length) fields.get('outputEncoding').control.value = 'download';
+    }
     for (const button of actionChoices.querySelectorAll('button')) button.disabled = busy || !permitted() || closed;
     for (const id of ['input-file', 'qr-image-file', 'qr-image-upload']) if ($(id)) $(id).disabled = closed;
     $('copy-node').disabled = !selected || !selected.nodeType || closed || allDigests() || selected.id === 'variableConversion';
     $('copy-node').title = allDigests() ? '选择单个算法后可复制对应节点配置' : selected?.id === 'variableConversion' ? '此页同时展示多种转换；流程节点每次选择一种转换' : '';
-    $('common-settings').disabled = !tools.length || closed;
+    if (base64Input.length || base64Input.reading) { $('copy-node').disabled = true; $('copy-node').title = '流程节点仅支持 65,536 字符以内的输入'; }
+    $('common-settings').disabled = !tools.length || closed || loading;
+    if ($('common-dialog').open) commonControls();
     cron.refresh();
   }
   function renderTabs(id, items, current, panelId, choose) {
     const container = $(id), focused = container.contains(document.activeElement) ? document.activeElement.id : '';
     container.replaceChildren(); $(panelId).removeAttribute('aria-labelledby');
-    for (const item of items) {
-      const button = document.createElement('button'); button.type = 'button'; button.id = id + '-' + item.id; button.textContent = item.label;
-      if (id === 'tools') { const mark = document.createElement('input'); mark.type = 'checkbox'; mark.checked = item.id === current; mark.tabIndex = -1; mark.setAttribute('aria-hidden', 'true'); button.prepend(mark); }
+    function tab(item, label = item.label) {
+      const button = document.createElement('button'); button.type = 'button'; button.id = id + '-' + item.id; button.textContent = label;
       button.setAttribute('role', 'tab'); button.setAttribute('aria-controls', panelId);
       button.setAttribute('aria-selected', String(item.id === current)); button.tabIndex = item.id === current ? 0 : -1;
       if (item.id === current) $(panelId).setAttribute('aria-labelledby', button.id);
-      button.addEventListener('click', () => choose(item.id)); container.append(button);
+      button.addEventListener('click', () => choose(item.id)); return button;
     }
-    if (focused) $(focused)?.focus();
+    if (id === 'tools' && category === 'plugins') pluginTabs(container, items, tab);
+    else container.append(...items.map(item => tab(item)));
+    if (focused) $(focused)?.focus({ preventScroll: true });
+    container.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   function openSignKeypair() {
     const dialog = document.createElement('dialog'), form = document.createElement('form'), heading = document.createElement('h3');
@@ -256,9 +331,8 @@ export async function mountDeveloperTools() {
     }
     $('run').hidden = liveTools.has(selected.id) || actionTools.has(selected.id) || selected.id === 'crontab';
     if (actionTools.has(selected.id)) {
-      const operations = selected.id === 'sign' ? ['sign', 'verify', 'keypair'] : selected.id === 'code' && !['javascript', 'json', 'css'].includes(fieldValue('language')) ? ['format'] : selected.operations;
+      const operations = selected.id === 'sign' ? ['sign', 'verify', 'keypair'] : selected.id === 'code' && !minifiable.includes(fieldValue('language')) ? ['format'] : selected.operations;
       for (const id of operations) {
-        if (id === 'format' && (selected.id === 'json' || selected.id === 'code' && ['javascript', 'json', 'html', 'css'].includes(fieldValue('language')))) continue;
         const button = document.createElement('button'); button.type = 'button'; button.textContent = operationLabel(id); button.dataset.operation = id;
         button.addEventListener('click', () => {
           if (id === 'keypair') { openSignKeypair(); return; }
@@ -274,9 +348,10 @@ export async function mountDeveloperTools() {
         actionChoices.append(left, right);
       }
     }
-    if (selected.id === 'sm2') {
+    if (['sm2', 'rsa'].includes(selected.id)) {
       const button = document.createElement('button'); button.type = 'button'; button.textContent = '生成密钥对';
-      button.addEventListener('click', () => { void execute({ operation: 'keypair', input: '', options: {} }); });
+      button.addEventListener('click', () => { void execute({ operation: 'keypair', input: '', options: selected.id === 'rsa' ? { bits: Number(fieldValue('bits')), hash: fieldValue('hash') } : {} }); });
+      if (selected.id === 'rsa') { const bits = fields.get('bits'); bits.wrapper.hidden = bits.control.disabled = false; actionChoices.append(bits.wrapper); }
       actionChoices.append(button);
     }
     if (selected.id === 'crontab') {
@@ -301,11 +376,17 @@ export async function mountDeveloperTools() {
     } else {
       $('operations').replaceChildren(); $('tool-content').removeAttribute('role'); $('tool-content').setAttribute('aria-labelledby', 'title');
     }
-    $('run').textContent = autoGenerate() ? '重新生成' : operationLabel(operation);
+    $('run').textContent = selected.pluginId ? '执行' : autoGenerate() ? '重新生成' : operationLabel(operation);
     // Additional API capabilities remain available as local controls, without inventing feature tabs.
-    if (!operations.length && !actionTools.has(selected.id) && selected.operations.length > 1 && !['regex', 'diffs', 'variableConversion', 'html', 'uuid'].includes(selected.id)) {
+    if (selected.id === 'uuid') {
+      const version = document.createElement('select'); version.setAttribute('aria-label', 'UUID 版本');
+      for (const id of ['v1', 'v3', 'v4', 'v5', 'v6', 'v7']) version.add(new Option('UUID ' + id, id));
+      version.value = operation; version.disabled = $('uuid-ulid').checked;
+      version.addEventListener('change', () => { selectOperation(version.value); actionChoices.querySelector('select')?.focus(); }); actionChoices.append(version);
+    }
+    if (!operations.length && !actionTools.has(selected.id) && selected.operations.length > 1 && !['regex', 'diffs', 'variableConversion', 'html', 'uuid', 'hash'].includes(selected.id)) {
       const select = document.createElement('select'); select.setAttribute('aria-label', '操作');
-      select.append(...selected.operations.filter(id => id !== 'requests' && (id !== 'format' || selected.id !== 'ulid')).map(id => new Option(operationLabel(id), id))); select.value = operation;
+      select.append(...selected.operations.filter(id => id !== 'requests').map(id => new Option(operationLabel(id), id))); select.value = operation;
       select.addEventListener('change', () => selectOperation(select.value)); actionChoices.append(select);
     }
     toolbar.hidden = $('run').hidden && !actionChoices.childElementCount;
@@ -316,6 +397,8 @@ export async function mountDeveloperTools() {
     renderTabs('tools', categoryItems(category), selected?.id, 'tool-panel', id => selectTool(tools.find(tool => tool.id === id)));
     $('empty-common').hidden = category !== 'common' || categoryItems(category).length > 0;
     $('tool-panel').hidden = !selected;
+    if (category === 'plugins') toolbar.prepend($('copy-node'));
+    else $('tools').after($('copy-node'));
     if (selected) renderOperations();
   }
   function selectCategory(id) {
@@ -344,6 +427,7 @@ export async function mountDeveloperTools() {
   }
   function selectOperation(value) {
     if (!selected || value === operation || !selected.operations.includes(value)) return;
+    if (selected.id === 'base64' && operation === 'decode') base64Input.clear();
     if (selected.id === 'qrCode') qrDrafts.set(operation, { input: primary().value, encoding: fieldValue('inputEncoding'), files: primary().value ? $('input-file')?.files : null });
     if ($('file-panel')) { $('input').value = ''; $('file-panel').remove(); }
     $('file-source-field')?.remove();
@@ -387,11 +471,11 @@ export async function mountDeveloperTools() {
       const wrapper = document.createElement(panel ? 'section' : flags ? 'fieldset' : composite ? 'div' : 'label');
       wrapper.className = panel ? 'field-panel' : 'option-field';
       const caption = document.createElement(panel ? 'h3' : flags ? 'legend' : 'span'); caption.textContent = spec.title;
-      const multiline = selected.id === 'regex' && ['expression', 'replacement'].includes(key);
+      const multiline = selected.id === 'regex' && ['expression', 'replacement', 'template'].includes(key);
       const choices = selected.id === 'bcrypt' && key === 'rounds' ? Array.from({ length: spec.maximum - spec.minimum + 1 }, (_, index) => spec.minimum + index) : selected.id === 'httpSnippet' && key === 'entry' ? [1] : selected.id === 'pinyin' && key === 'separator' ? ['', ' ', '-', '_', '.'] : spec.enum;
       const control = document.createElement(choices ? 'select' : panel ? 'page-code-editor' : multiline ? 'textarea' : 'input');
       control.id = 'option-' + key; control.setAttribute('aria-label', spec.title);
-      if (choices) control.append(...choices.map(value => new Option(value === '' ? '无分隔符' : value === ' ' ? '空格' : String(value), value)));
+      if (choices) control.append(...choices.map(value => new Option(value === '' ? '无分隔符' : value === ' ' ? '空格' : value === '\t' ? 'Tab' : String(value), value)));
       else if (panel) { control.setAttribute('language', ['schema', 'parameters'].includes(key) ? 'json' : 'plaintext'); control.setAttribute('data-label', spec.title); control.setAttribute('placeholder', spec.title); control.setAttribute('rows', '8'); }
       else if (spec.type === 'boolean') { control.type = 'checkbox'; wrapper.classList.add('checkbox-field'); }
       else if (spec.type === 'integer') { control.type = 'number'; control.min = spec.minimum; control.max = spec.maximum; control.step = '1'; }
@@ -399,11 +483,18 @@ export async function mountDeveloperTools() {
       if (spec.type === 'boolean') control.checked = spec.default; else control.value = spec.default;
       control.addEventListener('input', () => {
         if (selected.id === 'qrCode' && key === 'outputEncoding') { void formatQrOutput(); return; }
-        if (key === 'inputEncoding' || selected.id === 'dataValidation' && key === 'encoding') { $('input').value = ''; $('file-panel')?.remove(); }
+        if (key === 'inputEncoding' || selected.id === 'dataValidation' && key === 'encoding') {
+          if (selected.id === 'base64' && control.value === 'upload') base64Input.clear();
+          if ($('file-panel') || control.value === 'upload') $('input').value = '';
+          $('file-panel')?.remove();
+        }
         if (key === 'outputFormat' && uuidRaw && selected.id === 'uuid') { clearTimeout(autoTimer); autoTimer = setTimeout(() => { void formatUuid(); }, 180); }
         else inputChanged();
       });
-      if (['mode', 'algorithm', 'language', 'from', 'to', 'type', 'salted', 'inputEncoding', 'encoding', 'textPosition', 'parameterFormat'].includes(key)) control.addEventListener('change', updateForm);
+      if (['mode', 'algorithm', 'language', 'from', 'to', 'type', 'component', 'salted', 'inputEncoding', 'keyEncoding', 'encoding', 'textPosition', 'parameterFormat', 'outputFormat', 'deflate'].includes(key)) control.addEventListener('change', () => {
+        const focused = document.activeElement === control;
+        updateForm(); if (focused && !control.disabled) control.focus({ preventScroll: true });
+      });
       if (panel) wrapper.append(control); else if (spec.type === 'boolean') wrapper.append(control, caption); else wrapper.append(caption, control);
       (panel ? $('field-panels') : $('options')).append(wrapper);
       fields.set(key, { control, spec, wrapper, caption, panel });
@@ -424,12 +515,17 @@ export async function mountDeveloperTools() {
       fields.get('from').control.addEventListener('change', () => { fields.get('entry').control.replaceChildren(new Option('1', '1')); updateForm(); });
     }
     if (selected.id === 'serialize') fields.get('to').control.value = 'xml';
+    if (selected.id === 'base64') {
+      const output = fields.get('outputEncoding').control;
+      output.value = 'download';
+      for (const option of output.options) option.text = { download: '自动识别', utf8: 'UTF-8 文本', image: '图片', hex: 'Hex' }[option.value];
+    }
     if (selected.id === 'pinyin') {
       pinyinMode = 'normal'; fields.get('separator').control.value = ''; fields.get('toneType').control.value = 'none';
       const pattern = fields.get('pattern'); pattern.control.hidden = true; pattern.caption.hidden = true;
-      for (const [value, title] of [['normal', '普通'], ['tone', '声调'], ['abbr', '首字母']]) {
+      for (const [value, title] of [['normal', '普通'], ['tone', '声调'], ['first', '首字母'], ['initial', '声母'], ['final', '韵母']]) {
         const label = document.createElement('label'), radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'pinyin-mode'; radio.checked = value === 'normal'; label.append(radio, title); pattern.wrapper.append(label);
-        radio.addEventListener('change', () => { pinyinMode = value; pattern.control.value = value === 'abbr' ? 'first' : 'pinyin'; fields.get('toneType').control.value = value === 'tone' ? $('pinyin-number-tone').checked ? 'num' : 'symbol' : 'none'; inputChanged(); updateForm(); });
+        radio.addEventListener('change', () => { pinyinMode = value; pattern.control.value = ['normal', 'tone'].includes(value) ? 'pinyin' : value; fields.get('toneType').control.value = value === 'tone' ? $('pinyin-number-tone').checked ? 'num' : 'symbol' : 'none'; inputChanged(); updateForm(); radio.focus({ preventScroll: true }); });
       }
       const tone = fields.get('toneType'), number = document.createElement('input'); tone.control.hidden = true; number.type = 'checkbox'; number.id = 'pinyin-number-tone'; tone.caption.textContent = '数字声调'; tone.wrapper.prepend(number); tone.wrapper.classList.add('checkbox-field');
       number.addEventListener('change', () => { tone.control.value = number.checked ? 'num' : 'symbol'; inputChanged(); });
@@ -501,7 +597,8 @@ export async function mountDeveloperTools() {
     }
     if (['hash', 'hmac'].includes(selected.id)) {
       const algorithm = fields.get('algorithm').control;
-      algorithm.prepend(new Option('全部算法', 'all')); algorithm.value = 'all';
+      if (selected.id === 'hash') algorithm.prepend(new Option('MD / SHA 全系列', 'family'));
+      algorithm.prepend(new Option('常用算法', 'all')); algorithm.value = 'all';
     }
     if (selected.id === 'hmac') {
       const group = document.createElement('div'); group.className = 'tool-field-group hmac-key'; group.append(fields.get('key').wrapper, fields.get('keyEncoding').wrapper); $('input-panel').prepend(group);
@@ -510,14 +607,14 @@ export async function mountDeveloperTools() {
     }
     if (cryptoTools.has(selected.id) && fields.has('iv')) {
       const group = document.createElement('div'); group.className = 'tool-field-group crypto-iv'; $('options').append(group);
-      fields.get('fill').caption.hidden = true; fields.get('fill').wrapper.title = '自动填充 IV';
+      fields.get('fill').caption.textContent = '自动填充 IV';
     }
     if (selected.id === 'binary') for (const option of fields.get('bits').control.options) option.text = option.value + ' 位';
     if (selected.id === 'barcode') {
       const titles = { close: '不显示', top: '上方', bottom: '下方', left: '左对齐', center: '居中', right: '右对齐', monospace: '等宽', 'sans-serif': '无衬线', serif: '衬线', fantasy: '装饰', cursive: '手写' };
       for (const key of ['textPosition', 'textAlign', 'font']) for (const option of fields.get(key).control.options) option.text = titles[option.value];
     }
-    if (selected.id === 'loremIpsum') for (const option of fields.get('unit').control.options) option.text = { paragraphs: '段落', sentences: '句子', words: '单词' }[option.value];
+    if (selected.id === 'loremIpsum') for (const option of fields.get('unit').control.options) option.text = { paragraphs: '段落', sentences: '句子', words: '单词', title: '标题', firstName: '名', lastName: '姓', fullName: '姓名', email: '邮箱', url: 'URL', shortText: '短文本', longText: '长文本' }[option.value];
     if (selected.id === 'hash') {
       const presets = document.createElement('datalist'); presets.id = 'hash-salt-presets';
       presets.append(...['hash(hash($input))', 'hash($input.$salt)', 'hash(hash($input).$salt)', 'hash($input).hash($salt)', 'hash(hash(hash($input)))', 'hash($salt.$input.$salt)', 'hash(hash($input.$salt).$salt)', 'hash($salt.hash($input.$salt).$salt)', 'hash($salt.hash($salt.$input.$salt).$salt)'].map(value => new Option(value, value)));
@@ -538,7 +635,8 @@ export async function mountDeveloperTools() {
         box.addEventListener('change', () => {
           if (id === 'ulid') {
             $('uuid-hyphens').disabled = $('uuid-bytes').disabled = box.checked;
-            uuidRaw = ''; inputChanged();
+            if (box.checked && ['v3', 'v5'].includes(operation)) selectOperation('v4');
+            uuidRaw = ''; renderOperations(); inputChanged();
           } else if (uuidRaw) { clearTimeout(autoTimer); autoTimer = setTimeout(() => { void formatUuid(); }, 180); }
           else controls();
         });
@@ -566,22 +664,30 @@ export async function mountDeveloperTools() {
         field.control.value = box.checked ? field.control.value + flag : field.control.value.replace(flag, ''); inputChanged();
       });
     }
+    const label = document.createElement('label'), remove = document.createElement('input');
+    remove.type = 'checkbox'; remove.id = 'regex-delete'; label.append(remove, '删除匹配内容'); group.append(label);
+    remove.addEventListener('change', () => { fields.get('replacement').control.disabled = remove.checked; inputChanged(); });
     field.wrapper.append(group);
-    const label = document.createElement('label'), box = document.createElement('input'); box.type = 'checkbox'; box.id = 'regex-delete';
-    label.className = 'option-field checkbox-field'; label.append(box, '删除匹配内容'); box.addEventListener('change', inputChanged); $('options').append(label);
+    fields.get('replacement').control.placeholder = '留空删除匹配内容';
+    fields.get('template').control.placeholder = '$0、$1、$<name>、\\n';
   }
   function selectTool(tool) {
     if (!tool) return;
     categoryTools.set(category, tool.id);
     if (selected?.id === tool.id) { renderNavigation(); return; }
-    selected = tool; operation = ['html', 'regex'].includes(tool.id) ? tool.operations[0] : toolOperations.get(tool.id) || { rsa: 'encrypt', sm2: 'encrypt', sign: 'sign', uuid: 'v4', httpSnippet: 'fetch' }[tool.id] || tool.operations[0];
+    base64Input.clear();
+    const previous = selected?.pluginId === tool.pluginId && !pluginForm?.form.hidden ? pluginForm : null;
+    pluginForm?.panel.remove(); pluginForm = null;
+    selected = tool; operation = ['html', 'hash'].includes(tool.id) ? tool.operations[0] : toolOperations.get(tool.id) || { rsa: 'encrypt', sm2: 'encrypt', sign: 'sign', uuid: 'v4', httpSnippet: 'fetch' }[tool.id] || tool.operations[0];
     toolbox.dataset.tool = tool.id; cron.activate(tool.id === 'crontab' ? tool : null);
     toolbox.dataset.specialized = String(views.supports(tool.id)); views.activate(tool, tools);
-    keyDrafts = { public: '', private: '' }; uuidRaw = ''; qrDrafts.clear();
+    keyDrafts = { public: '', private: '' }; uuidRaw = ''; loremText = ''; qrDrafts.clear();
     invalidateResult(); $('input').value = ''; $('input-line').value = ''; $('file-panel')?.remove(); $('file-source-field')?.remove();
-    $('title').textContent = tool.label; $('description').textContent = tool.description || '在当前浏览器内处理输入。';
-    if (tool.pluginId) $('description').textContent += ' 输入为 JSON 对象，参数说明：' + JSON.stringify(tool.inputSchema);
-    createFields(); updateForm(); renderNavigation(); controls(); message('输入内容只保留在当前页面，切换工具或关闭页面后清空。');
+    $('title').textContent = tool.label; $('description').textContent = tool.description || (tool.pluginId ? '' : '在当前浏览器内处理输入。');
+    createFields(); updateForm(); renderNavigation(); controls();
+    if (tool.pluginId) pluginForm = createPluginForm(tool, $('input'), inputChanged, message, previous);
+    $('tool-content').scrollTop = 0;
+    message('');
     if (tool.id === 'regex') { fields.get('expression').control.value = '[\\dheo]'; primary().value = new Date().getFullYear() + ' hello WORLD 你好世界'; }
     scheduleAuto();
   }
@@ -600,7 +706,7 @@ export async function mountDeveloperTools() {
       if (field.control.options.length !== formats.length || formats.some((value, index) => field.control.options[index]?.value !== value || field.control.options[index]?.text !== titles[value])) {
         field.control.replaceChildren(...formats.map(value => new Option(titles[value], value)));
         field.control.value = formats.includes(previous) ? previous : upload === 'qr-image' ? 'upload' : formats[0];
-        if (field.control.value !== previous) { $('input').value = ''; $('file-panel')?.remove(); }
+        if (field.control.value !== previous && $('file-panel')) { $('input').value = ''; $('file-panel').remove(); }
       }
     }
     if (!upload) { $('file-panel')?.remove(); $('file-source-field')?.remove(); return; }
@@ -680,7 +786,6 @@ export async function mountDeveloperTools() {
     $('qr-output-footer').hidden = !generating;
     const settings = $('qr-settings');
     settings.parentElement.hidden = !generating;
-    settings.parentElement.style.visibility = hasResult || settings.checked ? '' : 'hidden';
     if ($('download-file')) $('download-file').hidden = !image || !hasResult;
   }
   async function formatQrOutput() {
@@ -699,7 +804,7 @@ export async function mountDeveloperTools() {
       if (closed || current !== revision || file !== result) return;
       qrHex = null;
       if (fieldValue('outputEncoding') !== encoding) return;
-      $('output').value = error.message; updateQrResult(); message(error.message, true);
+      $('output').value = ''; updateQrResult(); message(error.message, true);
     }
   }
   function updateForm() {
@@ -719,7 +824,7 @@ export async function mountDeveloperTools() {
       if (!field.panel) $('options').append(field.wrapper);
     }
     if (selected.id === 'code') {
-      if (operation === 'minify' && !['javascript', 'json', 'css'].includes(fieldValue('language'))) {
+      if (operation === 'minify' && !minifiable.includes(fieldValue('language'))) {
         operation = 'format'; toolOperations.set(selected.id, operation);
       }
       renderOperations();
@@ -741,8 +846,16 @@ export async function mountDeveloperTools() {
     if (selected.id === 'httpSnippet') fields.get('entry').wrapper.hidden = fieldValue('from') !== 'har' || fields.get('entry').control.options.length < 2;
     if (selected.id === 'sm4') for (const key of ['iv', 'ivEncoding']) fields.get(key).control.disabled = fieldValue('mode') !== 'cbc';
     if (selected.id === 'pinyin') fields.get('toneType').wrapper.hidden = pinyinMode !== 'tone';
-    if (selected.id === 'sqlFillParameter') fields.get('parameters').control.setAttribute('language', fieldValue('parameterFormat') === 'json' ? 'json' : 'plaintext');
-    if (selected.id === 'regex') fields.get('replacement').control.disabled = $('regex-delete').checked;
+    if (selected.id === 'sqlFillParameter') {
+      const json = fieldValue('parameterFormat') === 'json', parameters = fields.get('parameters').control;
+      parameters.setAttribute('language', json ? 'json' : 'plaintext');
+      parameters.setAttribute('placeholder', json ? '[1, "Alice"]' : '1(Integer), Alice(String)');
+    }
+    if (selected.id === 'regex') {
+      $('options').dataset.operation = operation;
+      $('regex-delete').parentElement.hidden = operation !== 'replace';
+      fields.get('replacement').control.disabled = operation !== 'replace' || $('regex-delete').checked;
+    }
     if (selected.id === 'dataValidation') {
       const field = fields.get('algorithm'); field.wrapper.hidden = !field.control.value.startsWith('CRC');
       for (const option of field.control.options) option.hidden = !option.value.startsWith('CRC');
@@ -772,6 +885,7 @@ export async function mountDeveloperTools() {
     $('inputs').hidden = kind === 'none' && !panels;
     let title = selected.id === 'diffs' ? '原始文本' : selected.id === 'sqlFillParameter' ? 'SQL' : selected.id === 'bcrypt' ? '密码' : selected.id === 'json' ? 'JSON 输入' : '输入';
     if (selected.id === 'uuid' && ['v3', 'v5'].includes(operation)) title = '名称';
+    if (selected.id === 'ulid') title = operation === 'format' ? '每行一个 ULID' : '26 位 ULID';
     if (selected.id === 'time') title = operation === 'difference' ? '第一个 ISO 时间' : operation === 'timestamp' ? '时间戳或 ISO 日期' : 'ISO 日期时间';
     if (selected.id === 'crontab') title = 'Cron 表达式';
     if (selected.id === 'base64Image') title = operation === 'encode' ? '图片 data URL' : '图片 Base64 / data URL';
@@ -779,7 +893,13 @@ export async function mountDeveloperTools() {
     primary().setAttribute('aria-label', title);
     if (['bcrypt', 'sign', 'sqlFillParameter', 'variableConversion', 'binary'].includes(selected.id)) $('input').setAttribute('data-label', { bcrypt: '密码', sign: '原文', sqlFillParameter: 'SQL', variableConversion: '原文', binary: '十进制' }[selected.id]);
     if (selected.id === 'sqlFillParameter') $('input').setAttribute('placeholder', 'SELECT * FROM T WHERE id=? AND name = ?');
-    if (selected.id === 'barcode') $('input-line').placeholder = 'Example 1234';
+    $('input-line').placeholder = selected.id === 'barcode' ? 'Example 1234' : title;
+    if (selected.id === 'base64' && operation === 'decode') $('input').setAttribute('placeholder', 'Base64、Base64URL 或 data URL');
+    if (selected.id === 'ulid' && operation === 'format') $('input').setAttribute('placeholder', title);
+    if (selected.id === 'html') { $('input').setAttribute('data-label', '原文'); $('output').setAttribute('data-label', 'HTML 实体'); }
+    if (selected.id === 'certificate') $('input').setAttribute('placeholder', 'PEM 证书或 Base64 DER');
+    if (selected.id === 'dockerCompose') $('input').setAttribute('placeholder', 'docker run …');
+    if (selected.id === 'httpSnippet') $('input').setAttribute('placeholder', { curl: 'curl …', json: '{"url":"https://example.com"}', har: 'HAR JSON' }[fieldValue('from')]);
     $('output').setAttribute('aria-label', selected.id === 'html' ? 'HTML 实体' : '处理结果');
     if (selected.id === 'html') $('input').setAttribute('aria-label', '原文');
     if (fields.has('key') && ['rsa', 'sm2'].includes(selected.id)) {
@@ -793,17 +913,22 @@ export async function mountDeveloperTools() {
     if (selected.id === 'code') inputLanguage = outputLanguage = fieldValue('language');
     if (selected.id === 'asn1') outputLanguage = fieldValue('outputFormat');
     if (selected.id === 'svgToCss') { inputLanguage = 'html'; outputLanguage = 'css'; }
-    if (selected.id === 'httpSnippet') inputLanguage = fieldValue('from') === 'curl' ? 'plaintext' : 'json';
-    const supported = ['javascript', 'json', 'html', 'css'];
+    if (selected.id === 'httpSnippet') { inputLanguage = fieldValue('from') === 'curl' ? 'plaintext' : 'json'; outputLanguage = operation === 'fetch' ? 'javascript' : operation; }
+    if (selected.id === 'htmlToJsx') { inputLanguage = 'html'; outputLanguage = 'javascript'; }
+    if (selected.id === 'markdown') { inputLanguage = 'markdown'; outputLanguage = 'html'; }
+    if (selected.id === 'dockerCompose') outputLanguage = 'yaml';
+    if (selected.id === 'sqlFillParameter') inputLanguage = outputLanguage = 'sql';
+    if (selected.id === 'stringInspect') outputLanguage = 'json';
+    const supported = ['javascript', 'json', 'html', 'css', 'typescript', 'yaml', 'xml', 'less', 'scss', 'sql', 'php', 'markdown', 'python', 'go', 'java'];
     $('input').setAttribute('language', supported.includes(inputLanguage) ? inputLanguage : 'plaintext');
     $('output').setAttribute('language', supported.includes(outputLanguage) ? outputLanguage : 'plaintext');
     $('editors').before(toolbar, $('options'));
     if (['json', 'code', 'text', 'bcrypt', 'uuid', 'ulid', 'loremIpsum', 'randomRecipe'].includes(selected.id)) $('editors').after($('options'), toolbar);
     if (selected.id === 'sign') { fields.get('key').wrapper.before(toolbar); renderOperations(); }
-    if (liveTools.has(selected.id) && selected.id !== 'diffs') $('input-panel').querySelector('.section-title').append(toolbar);
+    if (selected.pluginId || liveTools.has(selected.id) && selected.id !== 'diffs') $('input-panel').querySelector('.section-title').append(toolbar);
     if (['aes', 'des', 'tripleDes', 'rc4', 'rabbit', 'sm2', 'sm4', 'gzip', 'pinyin'].includes(selected.id)) $('inputs').after($('options'));
     if (selected.id === 'rsa' && fields.get('key').wrapper.parentElement !== $('inputs')) $('inputs').prepend(fields.get('key').wrapper);
-    if (selected.id === 'rsa') outputOptions.append(fields.get('hash').wrapper);
+    if (selected.id === 'rsa') { outputOptions.append(fields.get('hash').wrapper); renderOperations(); }
     if (selected.id === 'sm2') fields.get('signature').wrapper.append(fields.get('signatureEncoding').wrapper);
     if (['serialize', 'httpSnippet'].includes(selected.id)) {
       if (fields.has('from')) inputOptions.append(fields.get('from').wrapper);
@@ -854,10 +979,10 @@ export async function mountDeveloperTools() {
     if (selected.id === 'qrCode' && operation === 'generate' && !$('qr-settings').checked) for (const key of active) if (!['inputEncoding', 'outputEncoding', 'image'].includes(key)) active.delete(key);
     for (const [key, { control, spec }] of fields) {
       if (!active.has(key)) continue;
-      if (control.disabled && !(selected.id === 'regex' && key === 'replacement')) continue;
+      if (selected.id === 'hash' && operation === 'all' && key === 'algorithm') continue;
+      if (control.disabled) continue;
       if (selected.id === 'qrCode' && /Start$|End$|GradientType$|Rotation$/.test(key) && !fieldValue(key.replace(/Start$|End$|GradientType$|Rotation$/, 'Gradient'))) continue;
       if (selected.id === 'bcrypt' && (operation === 'hash' ? key === 'hash' : key === 'rounds')) continue;
-      if (selected.id === 'regex' && operation !== 'replace' && key === 'replacement') continue;
       const value = spec.type === 'boolean' ? control.checked : spec.type === 'integer' ? Number(control.value) : control.value;
       if (spec.type === 'integer' && (!control.value || !Number.isInteger(value) || value < spec.minimum || value > spec.maximum)) throw new Error(spec.title + ' 超出允许范围');
       if (typeof value === 'string' && value.length > 65536) throw new Error(spec.title + ' 最多 65536 个字符');
@@ -869,14 +994,13 @@ export async function mountDeveloperTools() {
       if (upload === 'qr-image') options.inputEncoding = 'dataurl';
       if (upload === 'text' && selected.id === 'qrCode') options.inputEncoding = 'utf8';
     }
+    if (selected.id === 'regex' && operation === 'replace' && $('regex-delete').checked) options.replacement = '';
     if (selected.id === 'qrCode' && operation === 'generate') options.imageFormat = 'png';
     if (['rc4', 'rabbit'].includes(selected.id)) options.type = 'simple';
-    if (cryptoTools.has(selected.id)) options.keyEncoding = 'utf8';
-    if (selected.id === 'sqlFillParameter') Object.assign(options, { parameterFormat: 'mybatis', dialect: 'question' });
     if (['hash', 'hmac'].includes(selected.id) && options.inputEncoding !== 'utf8') { options.multiple = false; if (selected.id === 'hash') options.salted = false; }
-    if (selected.id === 'regex' && $('regex-delete').checked) options.replacement = '';
+    if (selected.id === 'randomRecipe' && !['upper', 'lower', 'digits', 'words', 'symbols', 'custom'].some(key => options[key])) throw new Error('请至少选择一种字符或单词');
     if (selected.id === 'uuid') Object.assign(options, { uppercase: $('uuid-upper').checked, ...(!$('uuid-ulid').checked ? { hyphens: $('uuid-hyphens').checked, bytes: $('uuid-bytes').checked } : {}) });
-    const input = inputKind(selected.id, operation) === 'none' ? '' : primary().value;
+    const input = pluginForm ? JSON.stringify(pluginForm.read()) : selected.id === 'loremIpsum' && options.append ? loremText : inputKind(selected.id, operation) === 'none' ? '' : primary().value;
     if (input.length > 65536) throw new Error('输入最多 65536 个字符');
     if (JSON.stringify({ input, options }).length > 100000) throw new Error('单次参数超过 100000 字符，请缩小输入');
     return { operation, input, options };
@@ -891,20 +1015,38 @@ export async function mountDeveloperTools() {
     } catch (error) { if (current === revision) message(error.message, true); }
   }
   function appendDownload(file, parent) {
-    const download = document.createElement('button'); download.id = 'download-file'; download.type = 'button'; download.textContent = '下载';
+    const download = document.createElement('button'); download.id = 'download-file'; download.type = 'button'; download.textContent = '下载'; download.title = file.filename;
     download.addEventListener('click', () => {
-      let blob = new Blob([file.encoding === 'base64' ? Uint8Array.from(atob(file.content), char => char.charCodeAt(0)) : file.content], { type: file.mime }), filename = file.filename;
+      let blob = fileBlob(file), filename = file.filename;
       if (file.mime === 'image') {
         const match = /^data:(image\/(png|jpeg|gif|webp));base64,(.*)$/i.exec(file.content);
         if (match) { blob = new Blob([Uint8Array.from(atob(match[3]), char => char.charCodeAt(0))], { type: match[1] }); filename = 'image.' + match[2]; }
       }
-      const url = URL.createObjectURL(blob), anchor = document.createElement('a'); anchor.href = url; anchor.download = filename; anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const url = URL.createObjectURL(blob), anchor = document.createElement('a'); anchor.href = url; anchor.download = filename;
+      try { anchor.click(); void notify('已请求下载 ' + filename); }
+      catch (error) { void notify('下载失败：' + error.message, true); }
+      finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
     });
     parent.append(download);
   }
   function showResult(value, tool, body) {
     hasResult = true;
+    if (tool.pluginId) {
+      const text = typeof value === 'string', content = textValue(value);
+      $('output').setAttribute('language', text ? 'plaintext' : 'json'); $('output').value = content;
+      appendDownload({ content, mime: text ? 'text/plain' : 'application/json', filename: tool.id + (text ? '.txt' : '.json') }, $('output-panel').querySelector('.section-title'));
+      return pluginResult(tool, value, pluginForm, $('output-panel').querySelector('.section-title'));
+    }
+    if (tool.id === 'base64' && body.operation === 'decode' && (value?.encoding === 'base64' || value?.content instanceof Uint8Array)) {
+      const decoded = showDecodedFile(value, $('preview'), $('output'));
+      previewUrl = decoded.url;
+      appendDownload(value, $('output-panel').querySelector('.section-title'));
+      return decoded.text === undefined ? '解码完成' : decoded.summary;
+    }
+    if (tool.id === 'loremIpsum') loremText = value;
+    if (tool.id === 'hash' && body.operation === 'all') {
+      renderResultFields(Object.entries(value.hashes)); return value.bytes.toLocaleString() + ' 字节';
+    }
     if (tool.id === 'html') {
       $(body.operation === 'decode' ? 'input' : 'output').value = value;
       return;
@@ -934,14 +1076,20 @@ export async function mountDeveloperTools() {
       return;
     }
     if (tool.id !== 'barcode') $('output').value = textValue(value);
+    if (tool.id === 'httpSnippet' && body.options.report) {
+      $('output').value = value.code; return value.warnings.join(' · ') || '处理完成';
+    }
+    const suffix = { dockerCompose: 'yaml', svgToCss: 'css', htmlToJsx: 'jsx', markdown: 'html', sqlFillParameter: 'sql', certificate: 'txt', stringInspect: 'json' }[tool.id]
+      || (tool.id === 'serialize' ? ({ phpObject: 'php', phpArray: 'php', php: 'txt' }[body.options.to] || body.options.to) : '');
+    if (suffix) appendDownload({ content: $('output').value, mime: 'text/plain', filename: tool.id + '.' + suffix }, $('output-panel').querySelector('.section-title'));
     if (tool.id === 'regex' && body.operation === 'match') {
-      $('output').value = value.length ? '共 ' + value.length + ' 个匹配\n' + value.map(item => item.value).join('\n') : '没有匹配结果';
-      result = $('output').value;
+      $('output').value = value.map(item => item.value).join('\n'); result = $('output').value;
+      return value.length ? '共 ' + value.length + ' 个匹配' : '没有匹配结果';
     }
     if (tool.id === 'bcrypt') {
       if (body.operation === 'hash') fields.get('hash').control.value = value;
       else { const button = actionChoices.querySelector('[data-operation=verify]'); if (button) button.textContent = value.valid ? '验证（通过）' : '验证（失败）'; }
-      $('output').hidden = true; return;
+      $('output').hidden = true; return body.operation === 'verify' ? value.valid ? '验证通过' : '验证失败' : '已生成哈希';
     }
     if (inPlace() && typeof value === 'string') { primary().value = value; $('output').hidden = true; }
     if (body.operation === 'keypair' && value?.publicKey && value?.privateKey) {
@@ -949,8 +1097,11 @@ export async function mountDeveloperTools() {
       if (tool.id === 'sign') {
         const controls = fields.get('key').keyControls;
         controls.public.value = value.publicKey; controls.private.value = value.privateKey;
-      } else fields.get('key').control.value = keyDrafts[keyKind(operation)];
-      $('output').hidden = true; return;
+      } else {
+        fields.get('key').control.value = keyDrafts[keyKind(operation)];
+        renderResultFields(Object.entries(value));
+      }
+      $('output').value = ''; $('output').hidden = true; return '已生成密钥对';
     }
     if (['sign', 'sm2'].includes(tool.id) && body.operation === 'sign') {
       fields.get('signature').control.value = value;
@@ -959,7 +1110,7 @@ export async function mountDeveloperTools() {
     }
     if (tool.id === 'sign' && body.operation === 'verify') {
       const button = actionChoices.querySelector('[data-operation=verify]'); if (button) button.textContent = value.valid ? '验证（通过）' : '验证（失败）';
-      return;
+      return value.valid ? '验证通过' : '验证失败';
     }
     const structured = ['hash', 'hmac', 'variableConversion', 'time', 'jwt', 'rsa', 'sign', 'sm2', 'dataValidation', 'color', 'urlParse', 'ipcalc', 'ulid', 'uuid', 'text'].includes(tool.id);
     const object = structured && value && typeof value === 'object' && !Array.isArray(value) && !value.mime;
@@ -1006,12 +1157,16 @@ export async function mountDeveloperTools() {
   }
   async function execute(override) {
     if (!selected || busy || closed || !permitted()) return;
+    if (base64Input.reading || base64Input.length && operation !== 'decode') return;
     const tool = selected;
     invalidateResult(); const current = revision;
     try {
-      const body = override || inputValue(); busy = true; controls(); message('正在本地计算…');
+      const body = override || inputValue(); busy = true; controls(); message(tool.pluginId ? '正在执行插件…' : '正在处理数据…');
       let value;
-      if (tool.pluginId) {
+      if (tool.id === 'base64' && body.operation === 'decode' && base64Input.length) {
+        value = await base64Input.decode(() => current === revision && !closed && permitted());
+        if (!value) return;
+      } else if (tool.pluginId) {
         value = (await request('POST', tool.uri, JSON.parse(body.input || '{}'))).value;
       } else if (['hash', 'hmac'].includes(tool.id) && body.options.algorithm === 'all') {
         value = {};
@@ -1037,7 +1192,7 @@ export async function mountDeveloperTools() {
           field.control.value = String(chosen); field.wrapper.hidden = entries.length < 2; body.options.entry = chosen;
         }
         const uri = tool.id === 'uuid' && $('uuid-ulid').checked ? tools.find(item => item.id === 'ulid').operationUris.generate : tool.operationUris[body.operation];
-        let options = tool.id === 'uuid' ? { count: body.options.count, ...(body.options.namespace ? { namespace: body.options.namespace } : {}) } : body.options;
+        let options = tool.id === 'uuid' ? { count: body.options.count ?? 1, ...(body.options.namespace !== undefined ? { namespace: body.options.namespace } : {}) } : body.options;
         if (tool.id === 'qrCode' && body.operation === 'generate') options = { ...options, outputEncoding: 'image' };
         if (tool.id === 'uuid' && $('uuid-ulid').checked) delete options.namespace;
         const response = await request('POST', uri, { input: body.input, options });
@@ -1051,20 +1206,32 @@ export async function mountDeveloperTools() {
         value = (await request('POST', target.operationUris.format, { input: value, options })).value;
         if (current !== revision) return;
       }
-      result = value; showResult(result, tool, body); message('处理完成。');
+      result = value;
+      const summary = showResult(result, tool, body);
+      reverse.hidden = !['base64', 'url', 'unicode', 'hexString', 'gzip', 'punycode', 'backslash'].includes(tool.id) || $('output').hidden || !$('output').value
+        || body.operation === 'encode' && body.options.inputEncoding && body.options.inputEncoding !== 'utf8'
+        || body.operation === 'decode' && ['hex', 'base64'].includes(body.options.outputEncoding)
+        || tool.id === 'gzip' && (body.operation === 'encode' ? body.options.outputEncoding !== 'base64' : body.options.outputEncoding !== 'utf8');
+      message(summary || (value === '' ? '处理完成 · 结果为空' : '处理完成'), value?.valid === false || !!value?.truncated);
     } catch (error) {
       if (current === revision) {
-        message(error.message, true);
+        hasResult = false; result = null; clearPreview(); message(error.message, true);
         if (tool.id === 'barcode') $('preview').textContent = '生成失败：' + error.message;
-        else if (liveTools.has(tool.id) && tool.id !== 'html' && !$('result-fields').childElementCount) { $('output').hidden = false; $('output').value = error.message; }
         updateQrResult();
       }
     }
     finally { busy = false; controls(); if (autoPending) void execute(); }
   }
   $('run').addEventListener('click', () => { void execute(); });
+  document.addEventListener('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.isComposing || document.querySelector('dialog[open]')) return;
+    if (event.key.toLowerCase() === 'k') { event.preventDefault(); $('search').focus(); $('search').select(); }
+    if (event.key === 'Enter' && !$('run').disabled && !$('run').hidden) { event.preventDefault(); void execute(); }
+  }, { capture: true });
   $('search').addEventListener('input', renderSearch);
   $('search').addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'ArrowDown') { event.preventDefault(); $('search-tools').querySelector('button')?.focus(); }
     if (event.key === 'Escape') { $('search').value = ''; renderSearch(); }
     if (event.key === 'Enter') { event.preventDefault(); $('search-tools').querySelector('button')?.click(); }
   });
@@ -1199,18 +1366,28 @@ export async function mountDeveloperTools() {
   $('common-choices').addEventListener('dragend', endCommonDrag);
   $('common-choices').addEventListener('scroll', closeCommonMenu);
   $('common-dialog').addEventListener('scroll', closeCommonMenu);
+  function commonControls() {
+    const denied = missing(['data.read', 'data.write']);
+    $('common-save').disabled = !commonLoaded || closed || syncing || disconnected || !!denied.length;
+    if (savingCommon) return;
+    const status = $('common-status');
+    status.replaceChildren(); status.className = 'status-error';
+    if (denied.length) {
+      const link = $('permissions').cloneNode(true); link.removeAttribute('id'); link.hidden = false;
+      link.href = PageAgent.state.links.permissions;
+      status.append('保存常用需要 ' + denied.join('、') + ' · ', link);
+    } else if (!commonLoaded) status.textContent = commonLoadError || '正在加载常用设置…';
+  }
   $('common-settings').addEventListener('click', () => {
     if (savingCommon || closed) return;
-    commonDraft = [...common]; renderCommonSettings(); $('common-status').textContent = ''; $('common-status').className = 'status-pending'; $('common-dialog').showModal();
-    if (!commonLoaded) { $('common-status').textContent = '常用设置读取失败：' + commonLoadError; $('common-status').className = 'status-error'; }
-    $('common-save').disabled = !commonLoaded;
+    commonDraft = categoryItems('common').map(tool => tool.id); renderCommonSettings(); commonControls(); $('common-dialog').showModal();
   });
   $('common-reset').addEventListener('click', () => { commonDraft = defaultCommon.filter(id => tools.some(tool => tool.id === id)); renderCommonSettings(); });
   $('common-cancel').addEventListener('click', () => $('common-dialog').close());
   $('common-dialog').addEventListener('close', () => { closeCommonMenu(); endCommonDrag(); });
   $('common-dialog').addEventListener('cancel', event => { if (savingCommon) event.preventDefault(); });
   $('common-save').addEventListener('click', async () => {
-    if (savingCommon || !commonLoaded || closed) return;
+    if (savingCommon || $('common-save').disabled || closed) return;
     savingCommon = true; $('common-form').disabled = true; $('common-status').textContent = '正在保存…'; $('common-status').className = 'status-pending';
     try {
       const saved = await PageAgent.data.set('developer-tools.common', commonDraft, commonVersion);
@@ -1224,27 +1401,57 @@ export async function mountDeveloperTools() {
     } catch (error) { $('common-status').textContent = '保存失败：' + error.message + '。请重新加载后再修改。'; $('common-status').className = 'status-error'; }
     finally { savingCommon = false; $('common-form').disabled = false; }
   });
+  function updateCatalog(next) {
+    const initial = !tools.length, plugins = next.filter(tool => tool.pluginId);
+    if (!initial && JSON.stringify(plugins) === JSON.stringify(tools.filter(tool => tool.pluginId))) return;
+    tools = next;
+    if (categories.at(-1).id === 'plugins') categories.pop();
+    if (plugins.length) categories.push({ id: 'plugins', label: '插件工具', tools: plugins.map(tool => tool.id) });
+    if (initial) return;
+    if (!plugins.length && category === 'plugins') category = 'common';
+    if (selected?.pluginId && JSON.stringify(selected) !== JSON.stringify(plugins.find(tool => tool.id === selected.id))) {
+      const available = categoryItems(category), replacement = available.find(tool => tool.id === selected.id) || available[0];
+      selected = null; pluginForm.panel.remove(); pluginForm = null; invalidateResult();
+      if (replacement) selectTool(replacement);
+      message('插件工具已更新');
+    }
+    if ($('common-dialog').open && !savingCommon) {
+      commonDraft = commonDraft.filter(id => tools.some(tool => tool.id === id)); renderCommonSettings();
+    }
+    renderNavigation(); renderSearch();
+  }
   async function loadCatalog() {
-    controls();
-    if (!permitted() || loading || tools.length || closed) return;
-    loading = true;
+    if (loading) { reloadPending = true; return; }
+    if (closed || disconnected || syncing) return;
+    const initial = !tools.length;
+    if (initial && missing(['utilities.read']).length) { controls(); message(''); return; }
+    loading = true; catalogError = ''; controls();
     try {
-      const catalog = await request('GET', '/utilities');
-      if (closed) return;
-      tools = catalog.tools;
-      const pluginTools = tools.filter(tool => tool.pluginId).map(tool => tool.id);
-      if (pluginTools.length) categories.push({ id: 'plugins', label: '插件工具', tools: pluginTools });
-      if (!tools.length) { message('当前没有可用工具。'); return; }
-      try {
-        const stored = await PageAgent.data.get('developer-tools.common'); commonVersion = stored.version; commonLoaded = true;
-        if (Array.isArray(stored.value)) common = [...new Set(stored.value)].filter(id => tools.some(tool => tool.id === id));
-      } catch (error) { commonLoaded = false; commonLoadError = error.message; }
-      if (closed) return;
+      if (initial || pluginsChanged && !missing(['utilities.read']).length) {
+        if (initial) message('正在加载工具…');
+        pluginsChanged = false;
+        const catalog = await request('GET', '/utilities');
+        if (closed || syncing || missing(['utilities.read']).length) { pluginsChanged = true; return; }
+        if (!catalog.tools.length) throw new Error('当前没有可用工具');
+        updateCatalog(catalog.tools);
+      }
+      if (!commonLoaded && !missing(['data.read']).length) {
+        try {
+          const stored = await PageAgent.data.get('developer-tools.common'); commonVersion = stored.version; commonLoaded = true;
+          if (Array.isArray(stored.value)) common = [...new Set(stored.value)].filter(id => tools.some(tool => tool.id === id));
+          if (!initial && category === 'common' && selected && !common.includes(selected.id)) category = categories.find(item => item.tools?.includes(selected.id)).id;
+          if (!initial) renderNavigation();
+        } catch (error) { commonLoadError = '常用设置读取失败：' + error.message; }
+      }
+      if (closed || !initial) return;
       const tool = categoryItems('common')[0];
-      if (tool) selectTool(tool); else { renderNavigation(); controls(); message('可在「管理常用」中选择常用工具。'); }
-      renderSearch();
-      parameterReceiver = receiveLaunch;
-    } finally { loading = false; }
+      if (tool) selectTool(tool); else { renderNavigation(); message('可在「管理常用」中选择常用工具。'); }
+      renderSearch(); parameterReceiver = receiveLaunch;
+    } catch (error) { pluginsChanged = true; catalogError = error.message; message('', true); }
+    finally {
+      loading = false; controls();
+      if (reloadPending) { reloadPending = false; void loadCatalog(); }
+    }
   }
   async function receiveLaunch(input) {
     if (closed) throw new Error('应用已关闭，无法应用启动参数。');
@@ -1262,9 +1469,12 @@ export async function mountDeveloperTools() {
       if (views.supports(tool.id)) views.loadInput(payload.input, payload.operation);
       else if (tool.id === 'crontab') cron.loadInput(payload.input);
       else {
+        if (tool.id === 'hash' && payload.operation === 'all') fields.get('algorithm').control.value = 'family';
         selectOperation(payload.operation);
+        if (tool.id === 'base64') { base64Input.load(payload.input); return; }
         if (tool.id === 'qrCode' && operation === 'parse') { fields.get('inputEncoding').control.value = 'base64'; updateForm(); }
-        primary().value = tool.id === 'qrCode' && operation === 'parse' ? payload.input.replace(/^data:image\/[^;,]+;base64,/i, '') : payload.input;
+        if (tool.pluginId) pluginForm.raw(payload.input);
+        else primary().value = tool.id === 'qrCode' && operation === 'parse' ? payload.input.replace(/^data:image\/[^;,]+;base64,/i, '') : payload.input;
         if (tool.id === 'diffs') diffContainer.querySelector('page-code-editor').setAttribute('data-original', payload.input);
         invalidateResult(); scheduleAuto();
       }
@@ -1278,14 +1488,27 @@ export async function mountDeveloperTools() {
     const titleIcon = icons.create('fa-wrench');
     titleIcon.className = 'toolbox-icon';
     toolbox.querySelector('h1').prepend(titleIcon);
-    await loadCatalog();
+    let generation = PageAgent.state.permissions.generation;
     PageAgent.onChange(event => {
-      if (['disconnected', 'deleted', 'imported'].includes(event.change)) { closed = true; cron.close(); views.close(); invalidateResult(); controls(); message('应用连接或内容已变化，请重新加载页面。', true); }
-      if (['state', 'permissions'].includes(event.change)) {
-        if (!permitted()) invalidateResult();
-        loadCatalog().then(() => { if (!hasResult) scheduleAuto(); if (permitted()) views.refresh(); }).catch(error => message(error.message, true));
+      if (event.change === 'plugins') { pluginsChanged = true; void loadCatalog(); }
+      if (['deleted', 'imported'].includes(event.change)) { closed = true; cron.close(); views.close(); invalidateResult(); controls(); message('应用内容已变化，请重新加载页面。', true); }
+      if (event.change === 'permissions' || event.change === 'disconnected' || event.change === 'error' && syncing) {
+        syncing = event.change === 'permissions'; disconnected = !syncing;
+        if (base64Input.length) invalidateResult();
+        controls();
+        if (disconnected || base64Input.length) message('');
+      }
+      if (event.change === 'state' && !closed) {
+        const changed = disconnected || syncing || generation !== event.state.permissions.generation;
+        if (changed) pluginsChanged = true;
+        generation = event.state.permissions.generation; disconnected = syncing = false;
+        if (changed && (allowed !== permitted() || !hasResult)) {
+          invalidateResult(); message(''); views.refresh(); scheduleAuto();
+        }
+        void loadCatalog();
       }
     });
+    await loadCatalog();
   } catch (error) { message(error.message, true); }
-  window.addEventListener('pagehide', () => { closed = true; cron.close(); views.close(); optionResize.disconnect(); clearTimeout(autoTimer); revision++; clearPreview(); });
+  window.addEventListener('pagehide', () => { closed = true; revision++; clearTimeout(autoTimer); cron.close(); views.close(); optionResize.disconnect(); base64Input.clear(); result = null; clearPreview(); });
 }

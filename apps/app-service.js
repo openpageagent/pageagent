@@ -137,16 +137,19 @@
     }
     function resourceCatalog() {
       var entries = new Map();
-      var labels = root.ConversationProfileSchema.create().resourcePolicyCatalog().roots;
+      function add(name, description) {
+        if (entries.has(name)) return;
+        var group = root.ConversationProfileSchema.resourceLabel('/' + name.split('.')[0]);
+        entries.set(name, { name: name, group: group, description: description });
+      }
       options.resourceRoutes().forEach(function (route) {
         Object.values(route.methods).forEach(function (method) {
           method.permissions.forEach(function (name) {
-            if (entries.has(name)) return;
-            var module = name.split('.')[0], label = labels.find(function (item) { return item.uri === '/' + module; });
-            entries.set(name, { name: name, group: label ? label.label : module, description: method.summary || route.summary });
+            add(name, method.summary || route.summary);
           });
         });
       });
+      add('plugins.execute', '执行已注册的插件能力');
       return Array.from(entries.values()).sort(function (a, b) { return a.name.localeCompare(b.name); });
     }
     function defaultResourcePermissions() {
@@ -162,7 +165,7 @@
             if (permission.generation !== auth.generation) throw C.error('AUTHORIZATION_CHANGED', '权限已变化，请刷新后操作');
             if (!permission.enabled) throw C.error('PERMISSION_DENIED', '用户已关闭 SDK 调用');
             var scope = permission.resources || [];
-            (required || []).forEach(function (name) { if (!scope.includes(name)) throw C.error('PERMISSION_DENIED', '未授予模块权限: ' + name); });
+            (required || []).forEach(function (name) { if (!scope.includes(name)) throw C.error('PERMISSION_DENIED', '未授予模块权限：' + root.ConversationProfileSchema.modulePermissionLabel(name)); });
             t.result(scope);
           });
         });
@@ -192,12 +195,14 @@
       var meta = store.required(values[0]), p = values[1];
       Object.values(meta.slots).forEach(function (slot) { slot.parameters = slot.parameters ?? C.noParameters(); });
       var defaults = meta.__builtin && meta.__builtinDefaultPermissions;
+      var catalog = resourceCatalog();
+      if (Array.isArray(defaults?.resources)) catalog = catalog.filter(function (item) { return defaults.resources.includes(item.name); });
       return Object.assign({}, meta, { permissions: {
         appId: appId, generationScope: p.generationScope, enabled: p.enabled, resources: p.resources || [],
         defaultEnabled: defaults ? defaults.enabled : true,
         defaultGenerationScope: defaults && defaults.generationScope ? defaults.generationScope.slice() : C.CAPABILITIES.slice(),
         defaultResources: defaults && defaults.resources !== 'system' ? defaults.resources.slice() : defaultResourcePermissions(),
-        resourceCatalog: resourceCatalog(), generation: p.generation,
+        resourceCatalog: catalog, generation: p.generation,
       }, guidance: C.guidance, links: links(appId, meta.slug) });
     }
     function links(appId, slug) {
@@ -263,11 +268,11 @@
       // Recheck the persisted grant after those reads, immediately before use.
       if (operation || auth.dependencies && auth.dependencies.length) values = await authorizationState(auth);
       if (operation && operation.kind === 'local' && !(values[1].resources || []).includes('local.execute')) {
-        throw C.error('PERMISSION_DENIED', '未授予模块权限: local.execute');
+        throw C.error('PERMISSION_DENIED', '未授予模块权限：' + root.ConversationProfileSchema.modulePermissionLabel('local.execute'));
       }
       if (operation && operation.kind === 'utility') {
         var utilityPermission = operation.command === 'list' ? 'utilities.read' : 'utilities.execute';
-        if (!(values[1].resources || []).includes(utilityPermission)) throw C.error('PERMISSION_DENIED', '未授予模块权限: ' + utilityPermission);
+        if (!(values[1].resources || []).includes(utilityPermission)) throw C.error('PERMISSION_DENIED', '未授予模块权限：' + root.ConversationProfileSchema.modulePermissionLabel(utilityPermission));
       }
       return values;
     }
@@ -556,6 +561,11 @@
           if (!Array.isArray(input.resources) || input.resources.some(function (name) { return !names.includes(name); })) throw C.error('SCHEMA_VALIDATION_FAILED', '无效的模块权限');
         }
         await store.permissions(appId, input.generation, input); return summary(appId);
+      },
+      async patchResourcePermission(appId, revision, patch) {
+        if (!resourceCatalog().some(function (item) { return item.name === patch.resource; })) throw C.error('SCHEMA_VALIDATION_FAILED', '无效的模块权限');
+        var changed = await store.permissions(appId, patch.generation, patch, revision);
+        return { app: await summary(appId), changed: !!changed };
       },
       async getCode(appId, slot, field, query, fileName) {
         query = query || {};

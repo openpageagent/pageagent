@@ -7,11 +7,12 @@
     var handlers = { GET: {}, POST: {} };
     var routes = [support.route({
       template: '/utilities', resourceType: 'UtilityCatalog', relation: 'utilities',
-      summary: '扩展离线工具目录：与内置工具应用和流程节点共用', tags: ['offline', 'tools', '离线工具'],
-      methods: { GET: support.read(support.EMPTY_QUERY, 'utilities.read', 'utilities', '读取工具、操作、选项和节点类型') },
+      summary: '内置工具目录，同时列出已注册的插件工具。插件工具按自身权限执行。', tags: ['offline', 'tools', '内置工具'],
+      methods: { GET: support.read(support.EMPTY_QUERY, 'utilities.read', 'utilities', '查看工具列表和参数、支持的操作及节点类型') },
     })];
-    handlers.GET['/utilities'] = function (request) {
+    handlers.GET['/utilities'] = async function (request, context) {
       var plugins = root.PageAgentPlugins;
+      if (plugins && !context.pluginId) await plugins.initialized;
       return { statusCode: 200, primary: { uri: request.uri, type: 'UtilityCatalog', data: { tools: catalog.tools.concat(plugins ? plugins.host.utilities() : []) } } };
     };
     catalog.tools.forEach(function (tool) {

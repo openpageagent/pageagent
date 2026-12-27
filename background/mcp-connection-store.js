@@ -55,14 +55,6 @@
       if (!loading) loading = loadUncached().finally(function () { loading = null; });
       return loading.then(copy);
     }
-    function ensureStartupRead(item) {
-      var startup = item.workspaces.find(function (workspace) { return workspace.kind === 'startup'; });
-      if (!startup || startup.permissions.read && !startup.needsAuthorization) return false;
-      if (startup.needsAuthorization) startup.permissions = c.closedPermissions();
-      startup.permissions.read = true;
-      delete startup.needsAuthorization;
-      return true;
-    }
     async function loadUncached() {
       if (state) return copy(state);
       var stored = await chrome.storage.local.get(null);
@@ -74,9 +66,13 @@
             var url = c.url(item.url);
             if (item.url !== url) { item.url = url; updated = true; }
           }
-          var grants = ensureStartupRead(item), missingArpPermissions = !c.own(item, 'arpPermissions');
+          var missingArpPermissions = !c.own(item, 'arpPermissions');
           if (missingArpPermissions) item.arpPermissions = c.arpPermissions();
-          if (grants || missingArpPermissions) { changed(item, grants); updated = true; }
+          if (missingArpPermissions) { changed(item, false); updated = true; }
+          if (!item.directoryRevision && item.workspaces.some(function (workspace) { return Object.values(workspace.permissions).some(Boolean); })) {
+            item.workspaces.forEach(function (workspace) { workspace.permissions = c.closedPermissions(); });
+            changed(item, false); updated = true;
+          }
         });
         if (updated) await chrome.storage.local.set({ [key]: value });
         state = value; return copy(state);
@@ -89,7 +85,7 @@
         var url = stored['mcpUrl' + suffix] || 'ws://127.0.0.1:9999';
         var directory = stored['mcpLocalWorkingDirectory' + suffix] || '';
         var allowed = stored['mcpLocalToolsEnabled' + suffix] !== false;
-        var permissions = { read: allowed, write: allowed, execute: allowed };
+        var permissions = c.closedPermissions();
         var workspaces = [{ id: 'startup', kind: 'startup', alias: '工作目录', permissions: directory ? c.closedPermissions() : permissions }];
         var workspaceId = 'startup';
         if (directory) {
@@ -102,7 +98,6 @@
         connections[id] = { id: id, alias: alias, migrationRepair: repair, url: url, enabled: stored['mcpEnabled' + suffix] === true && !repair,
           expectedServerId: null, runTabMode: stored['mcpRunTabMode' + suffix] || 'reuseOpenTab',
           desktopEnabled: allowed, arpPermissions: c.arpPermissions(), grantRevision: 1, configRevision: 1, workspaces: workspaces };
-        ensureStartupRead(connections[id]);
         order.push(id); migration = { connectionId: id, workspaceId: workspaceId, pending: true };
       }
       var migrated = { version: 2, clientId: clientId, clientName: String(stored['mcpClientName' + suffix] || 'Page Agent'), connections: connections, order: order, migration: migration };
@@ -124,7 +119,7 @@
       if (etag === undefined) c.fail('ETAG_REQUIRED', '修改配置必须提供 If-Match', 'PRECONDITION_REQUIRED');
       if (etag !== '"mcp-' + item.configRevision + '"') c.fail('ETAG_MISMATCH', '配置已被其他编辑更新，请刷新后重试', 'PRECONDITION_FAILED');
     }
-    function trusted(context) { if (!context || context.trustedConnectionUi !== true) c.fail('TRUSTED_UI_REQUIRED', '仅扩展连接配置页可以修改连接及目录授权', 'FORBIDDEN'); }
+    function trusted(context) { if (!context || context.trustedConnectionUi !== true) c.fail('TRUSTED_UI_REQUIRED', '仅扩展连接配置页可以修改连接配置', 'FORBIDDEN'); }
     function changed(item, grants) { item.configRevision = (item.configRevision || 1) + 1; if (grants) item.grantRevision++; }
     function validateNames(value, item) { c.uniqueAliases(Object.values(value.connections)); c.uniqueAliases(item.workspaces); }
     function importConnections(records, context, preview) {
@@ -156,18 +151,17 @@
             if (workspace.kind === 'startup' && (workspace.id !== 'startup' || workspace.alias !== '工作目录' || c.own(workspace, 'path'))) c.fail('STARTUP_IMMUTABLE');
             if (workspace.kind === 'custom' && workspace.id === 'startup') c.fail('INVALID_STARTUP');
             var old = previous && previous.workspaces.find(function (entry) { return entry.id === workspace.id && entry.path === workspace.path && entry.kind === workspace.kind; });
-            var workspaceId = workspace.kind === 'startup' ? 'startup' : old ? old.id : record.workspaceIds && record.workspaceIds[workspace.id] || crypto.randomUUID();
+            var workspaceId = workspace.id;
             var lastResolvedPath = item.expectedServerId && (workspace.lastResolvedPath
               || old && previous.expectedServerId === item.expectedServerId && old.lastResolvedPath);
-            var permissions = copy(c.permissions(workspace.permissions));
+            c.permissions(workspace.permissions);
             c.id(workspaceId);
             workspaceMap[workspace.id] = workspaceId;
             item.workspaces.push({ id: workspaceId, kind: workspace.kind, alias: c.alias(workspace.alias),
               ...(workspace.kind === 'custom' ? { path: c.workspacePath(workspace.path) } : {}),
               ...(lastResolvedPath ? { lastResolvedPath: lastResolvedPath } : { needsAuthorization: true }),
-              permissions: lastResolvedPath ? permissions : c.closedPermissions() });
+              permissions: c.closedPermissions() });
           }
-          ensureStartupRead(item);
           value.connections[id] = item; if (!previous) value.order.push(id);
           mapping[source.id] = { connectionId: id, workspaces: workspaceMap }; imported.push(item);
           prepared.push(Object.assign({}, record, { importId: id, workspaceIds: workspaceMap }));
@@ -190,7 +184,6 @@
         var id = crypto.randomUUID(); var item = { id: id, alias: c.alias(body.alias), url: c.url(body.url), enabled: false,
           expectedServerId: null, runTabMode: 'reuseOpenTab', desktopEnabled: false, arpPermissions: c.arpPermissions(), grantRevision: 1, configRevision: 1,
           workspaces: [{ id: 'startup', kind: 'startup', alias: '工作目录', permissions: c.closedPermissions() }] };
-        ensureStartupRead(item);
         value.connections[id] = item; value.order.push(id); validateNames(value, item); return item;
       });
     }
@@ -202,7 +195,11 @@
         if (c.own(patch, 'alias')) item.alias = c.alias(patch.alias);
         if (c.own(patch, 'url')) {
           var url = c.url(patch.url);
-          if (item.url !== url) { if (options.disconnect) options.disconnect(id, 'grant_revoked'); await credential('delete', id); item.url = url; delete item.serverName; }
+          if (item.url !== url) {
+            if (options.disconnect) options.disconnect(id, 'grant_revoked'); await credential('delete', id);
+            item.url = url; delete item.serverName; delete item.directoryRevision;
+            item.workspaces.forEach(function (workspace) { workspace.permissions = c.closedPermissions(); });
+          }
         }
         ['enabled', 'desktopEnabled'].forEach(function (name) {
           if (c.own(patch, name)) { if (typeof patch[name] !== 'boolean') c.fail('INVALID_BOOLEAN'); grants = grants || name === 'desktopEnabled' && item[name] !== patch[name]; item[name] = patch[name]; }
@@ -226,34 +223,7 @@
       });
     }
     function workspace(id, workspaceId, body, context, etag, action, pathStyle) {
-      trusted(context);
-      if (action !== 'delete') c.fields(body, ['alias', 'path', 'permissions'], action === 'create' ? ['path'] : []);
-      return transaction(function (value) {
-        var item = connection(value, id); if (action !== 'create') expected(item, etag);
-        var entry = item.workspaces.find(function (entry) { return entry.id === workspaceId; });
-        if (action === 'create') {
-          if (item.workspaces.length >= c.LIMITS.workspaces) c.fail('WORKSPACE_LIMIT');
-          entry = { id: crypto.randomUUID(), kind: 'custom', path: c.workspacePath(body.path, pathStyle),
-            alias: c.own(body, 'alias') ? c.alias(body.alias) : c.defaultWorkspaceAlias(body.path, pathStyle), permissions: c.closedPermissions() };
-          item.workspaces.push(entry);
-        } else if (!entry) c.fail('WORKSPACE_NOT_FOUND', '目录不存在', 'RESOURCE_NOT_FOUND');
-        if (entry.kind === 'startup' && (action === 'delete' || c.own(body, 'path') || c.own(body, 'alias'))) c.fail('STARTUP_IMMUTABLE');
-        if (action === 'delete') { item.workspaces = item.workspaces.filter(function (value) { return value !== entry; }); changed(item, true); return { id: workspaceId, deleted: true }; }
-        var pathChanged = c.own(body, 'path') && entry.path !== body.path;
-        if (c.own(body, 'permissions')) {
-          c.permissions(body.permissions, true);
-          if (entry.kind === 'startup' && body.permissions.read === false) c.fail('STARTUP_READ_REQUIRED', '工作目录必须保持可读，不能关闭读取权限');
-          if (pathChanged && Object.values(body.permissions).some(Boolean)) c.fail('PATH_CHANGE_REQUIRES_REAUTHORIZATION');
-          if (entry.needsAuthorization && !entry.lastResolvedPath && Object.values(body.permissions).some(Boolean)) c.fail('WORKSPACE_CONFIRMATION_REQUIRED', '请先连接服务端确认有效目录的实际路径，再开启权限');
-        }
-        var grants = action === 'create' || pathChanged || c.own(body, 'permissions') && Object.keys(body.permissions).some(function (key) { return entry.permissions[key] !== body.permissions[key]; });
-        if (pathChanged) { entry.path = c.workspacePath(body.path, pathStyle); entry.permissions = c.closedPermissions(); delete entry.lastResolvedPath; entry.needsAuthorization = true; }
-        if (c.own(body, 'alias')) { entry.alias = c.alias(body.alias); entry.migrationPending = false; }
-        if (entry.kind === 'custom' && entry.alias === '工作目录') c.fail('STARTUP_ALIAS_RESERVED');
-        if (body.permissions) { Object.assign(entry.permissions, body.permissions); if (Object.values(body.permissions).some(Boolean)) entry.needsAuthorization = false; }
-        if (item.migrationRepair) { try { c.url(item.url); item.workspaces.forEach(function (workspace) { if (workspace.kind === 'custom') c.workspacePath(workspace.path); }); item.migrationRepair = false; } catch (_) {} }
-        changed(item, grants); validateNames(value, item); return entry;
-      });
+      c.fail('DIRECTORY_MANAGED_BY_SERVER', '目录及权限由服务端管理，扩展只读展示', 'FORBIDDEN');
     }
     async function bind(id, response, url, clientId, pairingRevision) {
       return transaction(function (value) {
@@ -270,7 +240,7 @@
             workspace.permissions = c.closedPermissions(); workspace.needsAuthorization = true;
             delete workspace.lastResolvedPath;
           });
-          ensureStartupRead(item);
+          delete item.directoryRevision;
           if (value.migration && value.migration.connectionId === id) value.migration = null;
         }
         item.expectedServerId = response.serverId;
@@ -284,43 +254,16 @@
         if (item.expectedServerId !== serverId || item.url !== url) c.fail('AUTHORIZATION_CHANGED');
         if (configured.acceptedRevision !== item.grantRevision) return { resync: true, connection: item };
         item.serverName = serverName === undefined ? null : c.serverName(serverName);
-        var resync = false;
-        item.workspaces.forEach(function (entry) {
-          var confirmed = configured.workspaces.find(function (target) { return target.id === entry.id; });
-          if (!confirmed || !confirmed.resolvedPath) return;
-          if ((entry.lastResolvedPath && entry.lastResolvedPath !== confirmed.resolvedPath || confirmed.state === 'changed')
-            && (!entry.needsAuthorization || Object.values(entry.permissions).some(Boolean))) {
-            entry.permissions = c.closedPermissions(); entry.needsAuthorization = true; resync = true;
-          }
-          if (!['ready', 'changed'].includes(confirmed.state)) return;
-          entry.lastResolvedPath = confirmed.resolvedPath;
-          if (entry.migrationPending) {
-            try { entry.alias = c.defaultWorkspaceAlias(entry.path, pathStyle); entry.migrationPending = entry.alias === '工作目录'; }
-            catch (_) { entry.permissions = c.closedPermissions(); entry.needsAuthorization = true; resync = true; }
-          }
+        var workspaces = configured.workspaces.map(function (entry) {
+          return { id: entry.id, kind: entry.kind, alias: entry.alias,
+            ...(entry.kind === 'custom' ? { path: entry.path } : {}),
+            ...(entry.resolvedPath ? { lastResolvedPath: entry.resolvedPath } : {}),
+            permissions: copy(entry.effectivePermissions) };
         });
-        if (value.migration && value.migration.connectionId === id && value.migration.pending) {
-          var legacy = item.workspaces.find(function (entry) { return entry.id === value.migration.workspaceId; });
-          var startup = item.workspaces.find(function (entry) { return entry.id === 'startup'; });
-          var legacyConfirmed = legacy && configured.workspaces.find(function (entry) { return entry.id === legacy.id; });
-          var startupConfirmed = configured.workspaces.find(function (entry) { return entry.id === 'startup'; });
-          if (legacy && legacy !== startup && legacyConfirmed && startupConfirmed && startupConfirmed.state === 'ready'
-            && legacyConfirmed.resolvedPath && legacyConfirmed.resolvedPath === startupConfirmed.resolvedPath) {
-            startup.permissions = legacy.permissions; item.workspaces = item.workspaces.filter(function (entry) { return entry !== legacy; });
-            value.migration.workspaceId = 'startup'; resync = true;
-          }
-        }
-        var aliases = new Set();
-        item.workspaces.forEach(function (entry) {
-          var name = entry.alias.toLowerCase(); if (aliases.has(name) && !entry.needsAuthorization) { entry.migrationPending = true; entry.permissions = c.closedPermissions(); entry.needsAuthorization = true; resync = true; } aliases.add(name);
-        });
-        if (ensureStartupRead(item)) resync = true;
-        if (resync) changed(item, true);
-        if (value.migration && value.migration.connectionId === id && value.migration.pending) {
-          var migrated = configured.workspaces.find(function (workspace) { return workspace.id === value.migration.workspaceId; });
-          value.migration.confirmed = !resync && !!migrated && migrated.state === 'ready';
-        }
-        return { resync: resync, connection: item };
+        if (item.directoryRevision !== configured.directoryRevision || JSON.stringify(item.workspaces) !== JSON.stringify(workspaces)) changed(item, false);
+        item.directoryRevision = configured.directoryRevision; item.workspaces = workspaces;
+        if (value.migration && value.migration.connectionId === id) value.migration = null;
+        return { resync: false, connection: item };
       });
     }
     function updateName(name, context) {
@@ -331,6 +274,8 @@
       trusted(context); return transaction(async function (value) {
         for (var id of Object.keys(value.connections)) {
           if (options.disconnect) options.disconnect(id, 'grant_revoked'); await credential('delete', id);
+          delete value.connections[id].directoryRevision;
+          value.connections[id].workspaces.forEach(function (workspace) { workspace.permissions = c.closedPermissions(); });
           changed(value.connections[id], false);
         }
         value.clientId = crypto.randomUUID();
@@ -351,7 +296,7 @@
           var item = sameServer ? copy(previous) : {
             id: id, expectedServerId: null, runTabMode: 'reuseOpenTab', desktopEnabled: false,
             enabled: false, grantRevision: 1, configRevision: 1,
-            workspaces: [{ id: 'startup', kind: 'startup', alias: '工作目录', permissions: { read: true, write: false, execute: false } }],
+            workspaces: [{ id: 'startup', kind: 'startup', alias: '工作目录', permissions: c.closedPermissions() }],
           };
           item.builtinId = definition.id;
           item.url = url;
@@ -359,9 +304,7 @@
           if (!sameServer) {
             item.alias = definition.alias;
             item.arpPermissions = copy(c.arpPermissions(definition.arpPermissions));
-            if (definition.workspaces) item.workspaces = copy(definition.workspaces);
           }
-          ensureStartupRead(item);
           if (JSON.stringify(item) !== JSON.stringify(previous)) {
             if (previous) { item.configRevision = previous.configRevision + 1; item.grantRevision = previous.grantRevision + 1; }
             value.connections[id] = item;

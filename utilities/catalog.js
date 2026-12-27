@@ -91,7 +91,7 @@
   add('dockerCompose', 'Docker → Compose', '网络文本', ['convert'], {}, '输入 docker run 命令文本，仅生成 Compose YAML，不执行命令。');
 
   const byId = new Map(tools.map(item => [item.id, item]));
-  function get(id) { const value = byId.get(id); if (!value) throw new Error('未知离线工具：' + id); return value; }
+  function get(id) { const value = byId.get(id); if (!value) throw new Error('未知内置工具：' + id); return value; }
   function inputSchema(id) {
     const tool = get(id);
     // ARP selects the operation through its concrete URI, never a body discriminator.

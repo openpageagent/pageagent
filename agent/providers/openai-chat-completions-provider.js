@@ -42,21 +42,8 @@
     });
   }
 
-  function parseUsage(raw) {
-    raw = raw || {};
-    var prompt = Number(raw.prompt_tokens) || 0;
-    var cached = Number(raw.prompt_tokens_details && raw.prompt_tokens_details.cached_tokens
-      || raw.prompt_cache_hit_tokens) || 0;
-    var cacheWrite = Number(raw.prompt_tokens_details && raw.prompt_tokens_details.cache_write_tokens) || 0;
-    var output = Number(raw.completion_tokens) || 0;
-    return {
-      inputTokens: Math.max(0, prompt - cached - cacheWrite),
-      outputTokens: output,
-      totalTokens: Number(raw.total_tokens) || prompt + output,
-      cacheReadTokens: cached,
-      cacheWriteTokens: cacheWrite,
-      reasoningTokens: Number(raw.completion_tokens_details && raw.completion_tokens_details.reasoning_tokens) || 0,
-    };
+  function parseUsage(raw, previous) {
+    return utils.openAIUsage(raw, API_STYLE, previous);
   }
 
   function finishReason(value) {
@@ -128,10 +115,14 @@
       if (tools.length) body.tools = tools;
       var temperature = numberSetting(settings.temperature);
       var topP = numberSetting(settings.topP);
-      var maxTokens = input.purpose === 'context_summary'
-        ? Math.max(0, Math.floor(Number(input.maxOutputTokens) || Number(settings.maxTokens) || 0))
-        : 0;
-      if (maxTokens) body.max_tokens = maxTokens;
+      if (input.purpose === 'context_summary') {
+        var format = input.responseFormat;
+        if (format && format.type === 'json_schema') {
+          body.response_format = {
+            type: 'json_schema', json_schema: { name: format.name, schema: format.schema, strict: format.strict },
+          };
+        }
+      }
 
       var assistantEffort = String(settings.reasoningEffort || '').trim();
       var effort = assistantEffort && assistantEffort !== 'auto'
@@ -167,6 +158,8 @@
       });
       body = compatibleRequest.body;
       headers = compatibleRequest.headers;
+      var diagnostic = input.summaryDiagnostics;
+      if (diagnostic) diagnostic.format = body.response_format ? 'json_schema' : 'prompt';
       var opened = null;
       var responseId = '';
       var responseModel = '';
@@ -210,11 +203,13 @@
           url: endpoint,
           headers: headers,
           body: body,
+          omitOutputLimits: input.purpose === 'context_summary',
           signal: input.signal,
           timeoutMs: settings.timeoutMs || service.timeoutMs || service.requestTimeoutMs,
           maxRetries: settings.maxRetries !== undefined ? settings.maxRetries : service.maxRetries,
           maxRetryDelayMs: settings.maxRetryDelayMs || service.maxRetryDelayMs,
           trace: input.providerTrace,
+          summaryDiagnostics: input.summaryDiagnostics,
         });
       }
 
@@ -228,20 +223,36 @@
           opened = await openStream();
         }
         emit(input, { type: 'model_start', apiStyle: API_STYLE, model: model });
-        for await (var event of SSE.iterate(opened.response.body, opened.signal)) {
+        for await (var event of SSE.responseEvents(opened, diagnostic)) {
           if (opened.touch) opened.touch();
-          if (event.event === 'error') throw new Error(event.data || 'Chat Completions SSE error');
+          if (event.event === 'error') {
+            if (diagnostic) {
+              var failure = SSE.parseJson(event, diagnostic);
+              utils.observeSummary(input, API_STYLE, { error: failure.error || failure, status: 'failed', usage: failure.usage });
+            }
+            throw new Error(event.data || 'Chat Completions SSE error');
+          }
           if (event.data.trim() === '[DONE]') break;
-          var chunk = SSE.parseJson(event);
+          var chunk = SSE.parseJson(event, diagnostic);
+          if (diagnostic) utils.observeSummary(input, API_STYLE, chunk);
           if (chunk.error) throw new Error(utils.errorMessageFromBody(chunk) || utils.safeJsonStringify(chunk.error));
           if (chunk.id) responseId = responseId || String(chunk.id);
           if (chunk.model && String(chunk.model) !== model) responseModel = responseModel || String(chunk.model);
-          if (chunk.usage) usage = parseUsage(chunk.usage);
+          if (chunk.usage) usage = parseUsage(chunk.usage, usage);
           var choice = Array.isArray(chunk.choices) ? chunk.choices[0] : null;
           if (!choice) continue;
-          if (!chunk.usage && choice.usage) usage = parseUsage(choice.usage);
+          if (diagnostic) {
+            if (choice.usage) utils.observeSummary(input, API_STYLE, choice);
+            if (finish && (choice.finish_reason || choice.message || choice.delta && choice.delta.content)) {
+              diagnostic.incompleteReason = 'choice_after_finish';
+              throw new Error('Chat summary received data after finish_reason');
+            }
+            if (choice.finish_reason) diagnostic.responseStatus = choice.finish_reason;
+          }
+          if (choice.usage) usage = parseUsage(choice.usage, usage);
           if (choice.finish_reason) finish = finishReason(choice.finish_reason);
-          var delta = choice.delta || {};
+          var delta = choice.delta || diagnostic && choice.message || {};
+          if (diagnostic && delta.refusal) diagnostic.refused = true;
           var compatibilityEvents = compatibility.onResponseEvent({
             chunk: chunk,
             choice: choice,
@@ -266,7 +277,10 @@
           }
         }
         if (opened.signal.aborted) throw utils.normalizeError(null, opened.signal);
-        if (!finish) throw new Error('Chat Completions stream ended without finish_reason');
+        if (!finish) {
+          if (diagnostic && diagnostic.received) diagnostic.incompleteReason = 'missing_finish_reason';
+          throw new Error('Chat Completions stream ended without finish_reason');
+        }
         var calls = [];
         var replayBlocks = blocks.map(function (block, index) {
           if (block.type !== 'tool_call') return block;
@@ -299,6 +313,7 @@
         return result;
       } catch (error) {
         var normalized = utils.normalizeError(error, opened && opened.signal || input.signal);
+        if (usage.cacheReadKnown || usage.totalTokens > 0) normalized.providerUsage = usage;
         if (opened && opened.failTrace) await opened.failTrace(normalized);
         emit(input, {
           type: 'model_end', apiStyle: API_STYLE, model: model,

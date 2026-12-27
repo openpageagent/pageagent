@@ -1370,6 +1370,9 @@
         if (Number.isSafeInteger(originalThrough) && originalThrough >= 0) {
           compacted.throughSequence = compactedSequence(originalThrough);
         }
+        ['offloadedSequences', 'offloadedSummarySequences'].forEach(function (key) {
+          if (Array.isArray(compacted[key])) compacted[key] = compacted[key].map(compactedSequence);
+        });
         return compacted;
       });
       checkpoints.forEach(function (checkpoint) {
@@ -1538,7 +1541,22 @@
         }]),
       };
       var checkpoints = await backend.listCheckpoints(sourceConversationId);
-      checkpoints = checkpoints.filter(function (checkpoint) { return Number(checkpoint.throughSequence) <= boundary; }).map(function (checkpoint) {
+      var committedIds = new Map();
+      for (var event of prefix) {
+        if (event.type !== 'summary_committed') continue;
+        var commit = event.payload;
+        if (event.payloadRef) {
+          var blob = await getPayloadBlob(event.payloadRef.payloadId, event.payloadRef.sha256);
+          if (!blob || blob.conversationId !== sourceConversationId) throw journalError('INVALID_FORK_BOUNDARY', 'Missing summary commit');
+          commit = blob.value;
+        }
+        if (commit && commit.checkpointId) committedIds.set(commit.checkpointId, event.sequence);
+      }
+      checkpoints = checkpoints.filter(function (checkpoint) {
+        return committedIds.has(checkpoint.checkpointId) && Number(checkpoint.throughSequence) <= boundary;
+      }).sort(function (left, right) {
+        return committedIds.get(left.checkpointId) - committedIds.get(right.checkpointId);
+      }).map(function (checkpoint) {
         var copy = clone(checkpoint);
         copy.conversationId = targetConversationId;
         return copy;

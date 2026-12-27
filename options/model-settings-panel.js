@@ -235,6 +235,16 @@
       return String(Number((tokens / TOKENS_PER_K).toFixed(3)));
     }
 
+    function serviceTokenLimit(selector, label, unit) {
+      var control = $(selector);
+      var value = Number(control.value);
+      var tokens = Math.round(value * unit);
+      if (control.validity.badInput || !Number.isSafeInteger(tokens) || tokens < 0 || tokens > maxContextTokens || tokens / unit !== value) {
+        throw new Error(label + '应为 0 至 ' + maxContextTokens + ' 之间的整数 Token');
+      }
+      return tokens;
+    }
+
     function parseAutoCompactTokenLimitInput(value, contextTokens) {
       var percent = Math.floor(Number(value));
       if (!isFinite(percent) || percent < 50 || percent > 90) throw new Error('自动压缩阈值必须在 50-90 之间');
@@ -290,6 +300,8 @@
         model: text($('#model-name').value),
         visionModel: text($('#model-vision-model').value),
         summaryModel: text($('#model-summary-model').value),
+        summaryMaxContextTokens: serviceTokenLimit('#model-summary-max-context-tokens', '摘要上下文上限', TOKENS_PER_K),
+        summaryMaxOutputTokens: serviceTokenLimit('#model-summary-max-output-tokens', '摘要输出预留', 1),
         reasoningEffort: strictValue($('#model-reasoning-effort').value, REASONING_EFFORTS, '思考级别'),
         serviceTier: strictValue($('#model-service-tier').value, SERVICE_TIERS, '服务等级'),
         maxRetries: parseMaxRetriesInput($('#model-max-retries').value),
@@ -304,6 +316,7 @@
       [
         '#model-protocol', '#model-service-name', '#model-base-url', '#model-api-key',
         '#model-user-agent', '#model-name', '#model-vision-model', '#model-summary-model',
+        '#model-summary-max-context-tokens', '#model-summary-max-output-tokens',
         '#model-reasoning-effort', '#model-max-retries',
       ].forEach(function (selector) {
         var element = $(selector);
@@ -367,6 +380,8 @@
       $('#model-name').value = service.model || '';
       $('#model-vision-model').value = service.visionModel || '';
       $('#model-summary-model').value = service.summaryModel || '';
+      $('#model-summary-max-context-tokens').value = service.summaryMaxContextTokens ? renderMaxContextTokens(service.summaryMaxContextTokens) : '';
+      $('#model-summary-max-output-tokens').value = service.summaryMaxOutputTokens || '';
       $('#model-reasoning-effort').value = REASONING_EFFORTS[service.reasoningEffort] ? service.reasoningEffort : '';
       $('#model-service-tier').value = SERVICE_TIERS[service.serviceTier] ? service.serviceTier : 'auto';
       $('#model-max-retries').value = service.maxRetries === undefined || service.maxRetries === null
@@ -459,7 +474,7 @@
       if (!service) return Promise.reject(new Error('没有可保存的模型服务'));
       var creating = !service.id;
       var servicePatch = servicePatchFromControls();
-      var contextPatch = options.includeContext === false ? null : contextPatchFromControls();
+      var contextPatch = options.includeContext === false || contextSignature() === modelContextBaseline ? null : contextPatchFromControls();
       var request = service.id
         ? resourceClient.get(itemUri(service.id)).then(function () {
           return resourceClient.authorizedPatch(itemUri(service.id), servicePatch, mutationOptions('model-service', { ifMatch: 'cached' }));
@@ -514,6 +529,8 @@
         model: text(source.model),
         visionModel: text(source.visionModel),
         summaryModel: text(source.summaryModel),
+        summaryMaxContextTokens: source.summaryMaxContextTokens || 0,
+        summaryMaxOutputTokens: source.summaryMaxOutputTokens || 0,
         protocol: protocol,
         userAgent: text(source.userAgent),
         reasoningEffort: REASONING_EFFORTS[source.reasoningEffort] ? source.reasoningEffort : 'auto',

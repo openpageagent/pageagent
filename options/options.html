@@ -259,14 +259,14 @@ return result                                          // 返回值写入节点�
           </div>
           <div class="mcp-info">
             <h4>1. 启动服务端</h4>
-            <p><b>运行环境：</b>Node 22.16.0+。填写发布包解压目录，在终端切换到希望使用的工作目录，再运行下方命令。示例使用本机默认端口。</p>
+            <p><b>运行环境：</b>Node 22.16.0+。解压同版本的 <code>page-agent-server-&lt;version&gt;.zip</code>，填写其中的服务端目录。在终端切换到工作目录，再运行下方命令。</p>
             <div class="form-row">
-              <label for="mcp-extension-dir">扩展解压目录</label>
-              <input type="text" id="mcp-extension-dir" placeholder="/path/to/page-agent-extension">
+              <label for="mcp-extension-dir">服务端解压目录</label>
+              <input type="text" id="mcp-extension-dir" placeholder="/path/to/page-agent-server">
             </div>
             <label class="mcp-snippet-label">启动命令</label>
             <page-code-editor readonly language="shell" rows="3" id="mcp-start-command" aria-label="MCP 服务端启动命令"></page-code-editor>
-            <p><b>工作目录：</b>上方路径只定位服务端程序；文件操作和 Bash 的起始目录取终端当前目录。认证、审计及状态默认保存在该目录下的 <code>./data</code>，可用 <code>--state-dir &lt;目录&gt;</code> 指定。</p>
+            <p><b>工作目录：</b>上方路径只定位服务端程序。认证、审计及状态默认保存在终端当前目录下的 <code>./data</code>，可用 <code>--state-dir &lt;目录&gt;</code> 指定。文件操作和 Bash 从所选授权目录开始。</p>
             <p><b>两种凭据：</b>配对密码用于扩展首次配对，HTTP 令牌用于外部 MCP 客户端，分别生成。未配置时先复用已保存的凭据，没有才自动生成；自动生成的明文只显示一次，请保存。</p>
             <p><b>显式设置：</b><code>--password &lt;密码&gt;</code> 设置或重置配对密码，重置会撤销已有配对；<code>PAGE_AGENT_HTTP_BEARER_TOKEN</code> 设置 HTTP 令牌。重启时继续使用同一数据目录才能保留身份和凭据。</p>
             <p><b>名称与端口：</b>服务端名称默认取 hostname，可用 <code>--server-name "开发机"</code> 设置；WebSocket 默认 9999，HTTP 默认 9998，可分别用 <code>--ws-port</code>、<code>--http-port</code> 修改。</p>
@@ -279,7 +279,7 @@ return result                                          // 返回值写入节点�
               <li><b>首次配对：</b>点击「配对服务端」并输入配对密码，成功后即可操作连接开关。</li>
               <li><b>开启连接：</b>配对后打开连接开关；关闭开关会断开连接并停止自动重连，配对信息会保留。</li>
               <li><b>配置服务端：</b>连接就绪后，点击连接卡片的「打开配置页」，使用同一主机名和默认 HTTP 端口 9998 打开服务端配置中心，再输入 HTTP 令牌登录。使用自定义 HTTP 地址时，直接在浏览器打开该地址下的 <code>/config</code>。</li>
-              <li><b>按需授权：</b>扩展使用服务端文件、命令能力时，在「权限」中配置目录；桌面操作需开启「允许操作服务端桌面」。仅操作浏览器页面无需授权服务端目录或桌面。</li>
+              <li><b>按需授权：</b>扩展使用服务端文件、命令能力时，目录由服务端授权，在「权限」中查看；桌面操作需开启「允许操作服务端桌面」。仅操作浏览器页面无需授权服务端目录或桌面。</li>
             </ol>
             <p><b>名称与身份：</b>连接别名由本扩展保存，服务端名称由服务端设置；连接日志同时显示双方名称和 ID，可点击复制。当前浏览环境的连接共用客户端身份，普通与隐私环境的身份和配对信息独立。</p>
             <p><b>凭据恢复：</b>密钥丢失或凭据失效时，连接开关保持不变，点击「重新配对」更新密钥。开关开着就自动连接，关着就保持断开；更换服务端会重置目录和桌面授权。</p>
@@ -516,7 +516,8 @@ return result                                          // 返回值写入节点�
               <p><b>密钥：</b>不回显，留空保留原值，点击「清除密钥」移除。User-Agent 仅用于当前服务，留空用浏览器默认值。</p>
               <p><b>视觉与摘要：</b>留空使用文本模型；截图需支持图片输入，摘要共用服务地址和凭据。思考级别 <code>auto</code> 不传参数。</p>
               <p><b>请求重试：</b>0–50 次，默认 15，0 为关闭；仅重试瞬时故障，配额和账单错误不重试。</p>
-              <p><b>全局上下文：</b>对所有服务生效，1 K = 1000 Token；压缩阈值为 50–90%，90% 使用默认阈值。</p>
+              <p><b>摘要预算：</b>按当前服务保存，留空或 0 沿用对话预算。仅独立摘要模型可指定更大的窗口。输出预留只用于选材；Messages 的 <code>max_tokens</code> 与普通对话按同一规则计算。</p>
+              <p><b>全局上下文：</b>更新默认服务的上下文设置，1 K = 1000 Token；压缩阈值为 50–90%，90% 使用默认阈值。</p>
             </div>
           </details>
           <div id="model-services-list" class="item-list" aria-label="模型服务列表"></div>
@@ -584,6 +585,17 @@ return result                                          // 返回值写入节点�
               <div class="form-row">
                 <label for="model-max-retries">请求重试次数</label>
                 <input type="number" id="model-max-retries" min="0" max="50" step="1" inputmode="numeric" placeholder="15">
+              </div>
+              <div class="form-row">
+                <label for="model-summary-max-context-tokens">摘要上下文上限</label>
+                <div class="input-with-unit">
+                  <input type="number" id="model-summary-max-context-tokens" min="0" max="1000" step="0.001" inputmode="decimal" placeholder="留空沿用主模型窗口">
+                  <span class="unit-suffix">K</span>
+                </div>
+              </div>
+              <div class="form-row">
+                <label for="model-summary-max-output-tokens">摘要输出预留（含思考，Token）</label>
+                <input type="number" id="model-summary-max-output-tokens" min="0" max="1000000" step="1" inputmode="numeric" placeholder="仅用于本地估算，不指定输出长度">
               </div>
             </div>
             <div class="model-global-settings">
@@ -728,6 +740,13 @@ return result                                          // 返回值写入节点�
         </details>
         <div class="help-doc">
 
+          <h3>v1.4.0</h3>
+          <ul>
+            <li><b>页面对话</b>：新增「打开对话」菜单入口，优化使用体验。</li>
+            <li><b>流程执行</b>：优化侧边栏和流程权限。</li>
+            <li><b>内置应用</b>：优化使用体验。</li>
+          </ul>
+
           <h3>v1.3.0</h3>
           <ul>
             <li><b>插件管理</b>：新增能力插件，支持独立启停、配置与复制。</li>
@@ -791,7 +810,7 @@ return result                                          // 返回值写入节点�
           <ul>
             <li><b>应用</b>：新增应用管理与开发助手，支持通过对话或代码创建应用、预览发布，并调用流程和脚本。</li>
             <li><b>内置应用</b>：新增「开发者工具箱」、Developer Utils 和「GitLab 批量操作」，支持复制后修改。</li>
-            <li><b>离线工具</b>：新增编解码、格式转换、加密校验等工具，支持对话、应用、流程和脚本调用。</li>
+            <li><b>内置工具</b>：新增编解码、格式转换、加密校验等工具，支持对话、应用、流程和脚本调用。</li>
             <li><b>代码编辑</b>：升级代码编辑器，支持语法高亮、查找和格式化。</li>
             <li><b>流程节点</b>：新增本地文件、Bash 和桌面操作节点。</li>
             <li><b>代理配置</b>：新增浏览器代理设置，支持域名匹配、绕过规则和 HTTP／HTTPS 代理认证。</li>
@@ -1008,7 +1027,7 @@ return result                                          // 返回值写入节点�
         <div class="drawer-guide-content">
           <p><b>配对凭据：</b>验证成功后保存凭据，密码用后清除。配对保持开关原状态；连接关闭时，配对只临时联系服务端，完成后立即断开。</p>
           <p><b>重新配对：</b>更新密钥，不改变连接开关。开关开启时自动使用新密钥连接，关闭时保持断开。</p>
-          <p><b>更换服务端：</b>保留连接开关和目录配置；工作目录恢复只读，其他目录及桌面权限关闭，需重新授权。</p>
+          <p><b>更换服务端：</b>保留连接开关，目录授权由新服务端同步；桌面权限关闭，需重新开启。</p>
         </div>
       </details>
       <div class="drawer-section">
@@ -1033,60 +1052,54 @@ return result                                          // 返回值写入节点�
       <section class="mcp-settings-group mcp-permission-section" aria-labelledby="mcp-workspaces-title">
         <header class="section-header">
           <h3 id="mcp-workspaces-title">目录权限</h3>
-          <button type="button" class="btn-primary" id="btn-mcp-local-directory-add" aria-expanded="false" aria-controls="mcp-local-directory-form">新增目录</button>
+          <button type="button" class="btn-secondary" id="btn-mcp-local-directory-add">打开服务端配置</button>
         </header>
         <details class="reference-panel">
           <summary>目录权限说明</summary>
           <div class="mcp-info">
-            <p><b>编辑保存：</b>点击目录卡片编辑，保存后生效；工作目录默认可读。</p>
-            <p><b>目录授权：</b>新目录先保存并确认路径，再授权；修改路径会关闭全部权限。</p>
+            <p><b>目录授权：</b>此处只读显示当前客户端的目录权限。在服务端「连接配置 → 目录管理」调整授权后自动同步。内置目录的预设权限由清单管理，修改文件后重启生效。</p>
             <p><b>权限边界：</b>命令使用服务端进程权限，不受文件开关限制；父目录授权可能覆盖子目录，关闭子目录权限不构成系统级拒绝。</p>
           </div>
         </details>
         <div id="mcp-workspace-list" class="item-list" aria-label="目录权限列表"></div>
           <form id="mcp-local-directory-form" class="editor hidden" aria-labelledby="mcp-directory-form-title">
-            <h4 id="mcp-directory-form-title">编辑目录</h4>
+            <h4 id="mcp-directory-form-title">目录详情</h4>
             <div class="form-grid">
               <div class="form-row">
                 <label for="mcp-local-working-directory">远端绝对路径</label>
-                <input type="text" id="mcp-local-working-directory" required maxlength="4096" placeholder="服务端上的绝对路径" aria-describedby="mcp-directory-form-hint">
+                <input type="text" id="mcp-local-working-directory" readonly aria-describedby="mcp-directory-form-hint">
               </div>
               <div class="form-row">
-                <label for="mcp-new-workspace-alias">目录别名（可选）</label>
-                <input type="text" id="mcp-new-workspace-alias" maxlength="200" placeholder="留空保留当前别名">
+                <label for="mcp-new-workspace-alias">目录别名</label>
+                <input type="text" id="mcp-new-workspace-alias" readonly>
               </div>
             </div>
             <p class="form-help" id="mcp-directory-form-hint" role="status"></p>
             <div id="mcp-workspace-controls" class="mcp-workspace-permissions" role="group" aria-label="目录权限">
               <div class="form-row">
                 <label class="switch-label">
-                  <input type="checkbox" id="mcp-workspace-read" data-permission="read" aria-describedby="mcp-directory-form-hint">
+                  <input type="checkbox" id="mcp-workspace-read" data-permission="read" disabled aria-describedby="mcp-directory-form-hint">
                   <span class="switch-slider"></span>
                   <span class="switch-text">读取文件</span>
                 </label>
-                <small id="mcp-workspace-read-hint" class="hidden">工作目录默认开启</small>
               </div>
               <div class="form-row">
                 <label class="switch-label">
-                  <input type="checkbox" id="mcp-workspace-write" data-permission="write" aria-describedby="mcp-directory-form-hint">
+                  <input type="checkbox" id="mcp-workspace-write" data-permission="write" disabled aria-describedby="mcp-directory-form-hint">
                   <span class="switch-slider"></span>
                   <span class="switch-text">写入文件</span>
                 </label>
               </div>
               <div class="form-row">
                 <label class="switch-label">
-                  <input type="checkbox" id="mcp-workspace-execute" data-permission="execute" aria-describedby="mcp-directory-form-hint">
+                  <input type="checkbox" id="mcp-workspace-execute" data-permission="execute" disabled aria-describedby="mcp-directory-form-hint">
                   <span class="switch-slider"></span>
                   <span class="switch-text">执行命令</span>
                 </label>
               </div>
             </div>
-            <p class="form-help">目录信息和权限修改后，点击「保存」生效。</p>
             <div class="editor-actions">
-              <button type="submit" class="btn-primary" id="btn-mcp-local-directory-save" disabled>保存</button>
-              <button type="button" class="btn-secondary" id="btn-mcp-local-directory-cancel">取消</button>
-              <span class="spacer"></span>
-              <button type="button" class="btn-danger hidden" id="btn-mcp-local-directory-delete">删除</button>
+              <button type="button" class="btn-secondary" id="btn-mcp-local-directory-cancel">关闭</button>
             </div>
           </form>
       </section>

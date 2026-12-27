@@ -413,7 +413,7 @@
       type: 'waitForCondition',
       label: '等待页面条件',
       needsPage: true,
-      description: '与 Agent /page/waits 使用同一验证引擎，等待 URL、文本、文档状态或目标元素状态',
+      description: '等待网址、页面文本、文档状态或目标元素状态满足条件',
       params: locatorParamDefinitions({ labelPrefix: '目标', selectorPlaceholder: '.result' }).concat([
         { key: 'conditionType', label: '条件类型', kind: 'select', required: true, default: 'text_present', options: enumOptions(WAIT_CONDITION_TYPES, WAIT_CONDITION_LABELS) },
         { key: 'text', label: '等待的文本（text 条件）', kind: 'text', placeholder: '操作成功' },
@@ -484,7 +484,7 @@
       type: 'executePageJavascript',
       label: '执行页面 JavaScript',
       needsPage: true,
-      description: '与 Agent /page/javascript-executions 使用同一页面运行时，支持只读/写入和 MAIN/ISOLATED world',
+      description: '在页面主环境或隔离环境执行脚本，支持只读和写入模式',
       params: [
         { key: 'source', label: 'JavaScript 源码', kind: 'textarea', editorLanguage: 'javascript', required: true, placeholder: 'return document.title' },
         { key: 'world', label: '执行 world', kind: 'select', default: 'MAIN', options: [
@@ -2581,7 +2581,7 @@
   utilityTools.forEach(function (tool) {
     TYPES.push({
       type: tool.nodeType, utilityId: tool.id, label: tool.label, needsPage: false,
-      description: '离线工具。' + tool.description + ' 与内置应用共用实现，无联网；输入 65536 字符以内，计算最多 15 秒。',
+      description: (tool.description ? tool.description + ' ' : '') + '与应用共用内置工具，无需联网。输入 65536 字符以内，计算最多 15 秒。',
       params: [
         { key: 'operation', label: '操作', kind: 'select', default: tool.operations[0], options: tool.operations.map(function (value) { return { value: value, label: value }; }) },
         { key: 'input', label: '输入文本', kind: 'textarea', default: '', placeholder: '{{last.value}}' },

@@ -1,0 +1,23 @@
+# Run from the project root: docker compose --env-file ./docker/mcp-server/.env -f ./docker/mcp-server/compose.yaml up -d --no-build
+name: page-agent
+
+services:
+  page-agent:
+    build:
+      context: ../..
+      dockerfile: docker/mcp-server/Dockerfile
+      args:
+        BASE_IMAGE: "${PAGE_AGENT_BASE_IMAGE:-page-agent-base:latest}"
+    image: "${PAGE_AGENT_SERVER_IMAGE:-page-agent-server:latest}"
+    init: true
+    working_dir: /app
+    volumes:
+      - ../..:/app
+      - ../../data:/data/page-agent
+    ports:
+      - "9999:9999"
+      - "9998:9998"
+    env_file:
+      - .env
+    restart: unless-stopped
+    stop_grace_period: 20s

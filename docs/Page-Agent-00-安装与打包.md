@@ -12,7 +12,9 @@
 4. 选择“加载已解压的扩展程序”，指定解压后的 `page-agent-extension/` 目录，该目录应直接包含 `manifest.json`。
 5. 点击扩展图标，在菜单中选择「侧边栏」，或按 `Alt+Shift+,`（macOS：`⌥⇧,`）打开侧边栏，再进入配置中心填写模型服务。按 `Alt+Shift+.`（macOS：`⌥⇧.`）关闭侧边栏，分别使用键帽带 `<` / `>` 的逗号键和句号键。
 
-快捷键可在 `chrome://extensions/shortcuts` 或 `edge://extensions/shortcuts` 中修改；扩展菜单显示浏览器实际分配的打开侧边栏和配置项快捷键。升级后若仍保留旧快捷键，可在上述页面重新设置。
+在允许扩展运行的网页上，选择「打开对话」或按 `Alt+Shift+C`（macOS：`⌥⇧C`）即可输入消息。流程运行时，侧边栏默认打开「流程」页签。
+
+在扩展菜单查看实际快捷键，在 `chrome://extensions/shortcuts` 或 `edge://extensions/shortcuts` 修改。
 
 加载源码时，克隆仓库并选择仓库根目录作为扩展目录。
 
@@ -31,9 +33,13 @@
 
 也可通过 MCP Server 的客户端 ARP 查询版本并更新扩展，见 [扩展版本与更新](Page-Agent-11-MCP服务.md#扩展版本与更新)。
 
+使用 MCP Server 时，下载同版本的[服务端包](#独立部署-mcp-server)并保留状态目录。在扩展「连接配置」更新「服务端解压目录」，到服务端[按客户端重新授权目录](./Page-Agent-11-MCP服务.md#目录与授权)。
+
 迁移到另一台设备前，在配置中心导出备份 JSON；新设备加载扩展后导入恢复，并重新配置模型凭据。
 
-备份不含模型服务凭据和 MCP 配对凭据，导入连接后需重新配对。「邮件通知」仅备份开关、连接与账号引用，服务端账号须单独备份，见[邮件备份与迁移](./Page-Agent-12-邮件通知.md#配置备份与恢复)。内置 GitLab 工具的导出会剔除访问令牌。
+- 备份不含模型凭据、MCP 配对凭据和内置 GitLab 工具的访问令牌。导入连接后需重新配对。
+- 选中「HTTP MCP 服务器」会导出令牌和请求头原值，请妥善保管备份。
+- 「邮件通知」仅备份开关、连接和账号引用，需[单独备份服务端账号](./Page-Agent-12-邮件通知.md#配置备份与恢复)。
 
 ## 生成 ZIP
 
@@ -41,45 +47,39 @@
 
 ```bash
 npm install
-cd mcp-server && npm install
-cd ..
+npm --prefix mcp-server ci --include=optional --ignore-scripts
 ./page-agent-build.sh
 ```
 
-版本号取自 `manifest.json`，产物为：
+默认在 `dist/` 生成两个 ZIP 及同名目录。单独打包时只需安装对应依赖：
 
-```text
-dist/page-agent-extension-<version>/
-dist/page-agent-extension-<version>.zip
-```
+- 扩展：安装根目录依赖，运行 `./page-agent-extension-build.sh`。
+- 服务端：安装 `mcp-server` 依赖，运行 `./page-agent-server-build.sh`。
 
-默认压缩扩展 JavaScript 和 CSS。保留扩展源文件格式，生成带 `-no-minify` 后缀的 ZIP（MCP 单文件仍压缩）：
+保留扩展 JS 和 CSS 原格式（扩展 ZIP 加 `-no-minify` 后缀）：
 
 ```bash
 ./page-agent-build.sh --no-minify
 ```
 
-自定义 ZIP 路径：
+自定义扩展 ZIP 路径：
 
 ```bash
 ./page-agent-build.sh --zip dist/page-agent-extension-custom.zip
 ```
 
-ZIP 内的顶层目录为 `page-agent-extension/`，其中直接包含 `manifest.json`。
-包内附带 `mcp-server/page-agent-mcp-server.cjs`。
-
-发布内容和压缩行为见[发布包与代码压缩](./Page-Agent-02-发布包与代码压缩.md)。
+指定服务端 ZIP 路径请用 `./page-agent-server-build.sh --zip <path>`。文件名与解压目录见[发布包与代码压缩](./Page-Agent-02-发布包与代码压缩.md#产物)。
 
 ## 独立打包 MCP Server
 
 需要 Node.js 22.16.0 或更高版本。在仓库根目录安装依赖并打包：
 
 ```bash
-npm --prefix mcp-server ci
+npm --prefix mcp-server ci --include=optional --ignore-scripts
 npm --prefix mcp-server run build:single
 ```
 
-依赖未变化时可跳过安装。产物为 `mcp-server/dist/page-agent-mcp-server.cjs`，在仓库根目录运行：
+服务入口、ACP 桥接和桌面依赖位于 `mcp-server/dist/`。在仓库根目录启动：
 
 ```bash
 node mcp-server/dist/page-agent-mcp-server.cjs
@@ -87,13 +87,13 @@ node mcp-server/dist/page-agent-mcp-server.cjs
 
 ## 独立部署 MCP Server
 
-需要 Node.js 22.16.0 或更高版本。将打包产物或 Release ZIP 中的 `mcp-server/page-agent-mcp-server.cjs` 复制到部署目录，在该目录启动：
+安装 Node.js 22.16.0 或更高版本，完整解压 `page-agent-server-<version>.zip`，在 `page-agent-server/` 下运行：
 
 ```bash
-node page-agent-mcp-server.cjs
+node mcp-server/page-agent-mcp-server.cjs
 ```
 
-部分桌面功能需额外安装 `robotjs`，见 [桌面操作](./Page-Agent-11-MCP服务.md#桌面操作)。迁移已有服务时，按 [服务端认证状态迁移](./Page-Agent-11-MCP服务.md#服务端认证状态迁移)保留身份与配对。
+自行打包时，将整个 `mcp-server/dist/` 复制为部署目录下的 `mcp-server/`。保留 `node_modules/` 即可使用随包的[桌面依赖](./Page-Agent-11-MCP服务.md#桌面操作)，无需另装 npm 包。
 
 单文件包含 Koishi 核心、内置平台适配器及独立配置页，无需额外安装这些依赖或复制页面文件。账号配置见[平台消息插件](./Page-Agent-15-平台消息插件.md)。
 
@@ -108,11 +108,7 @@ npm --prefix ./mcp-server install
 node mcp-server/index.js
 ```
 
-使用 Release ZIP 时，在解压后的扩展目录启动服务：
-
-```bash
-node mcp-server/page-agent-mcp-server.cjs
-```
+使用 ZIP 时见[独立部署 MCP Server](#独立部署-mcp-server)。
 
 首次启动自动生成并显示配对密码，后续启动复用已有密码。认证、审计和服务端状态默认统一保存在启动工作目录下的 `./data/`，可用 `--state-dir <目录>` 指定。旧版状态保存在工作目录根部时，按 [状态迁移说明](./Page-Agent-11-MCP服务.md#服务端认证状态迁移)迁移后启动。`--password <密码>` 用于设置或重置密码，并撤销已有配对；密码至少 12 个字符。
 
@@ -130,10 +126,10 @@ node mcp-server/page-agent-mcp-server.cjs
 
 ## 模型服务
 
-在配置中心的模型服务中填写：
+在配置中心「模型配置」中填写：
 
 - Base URL（例如 `https://api.example.com/v1` 或本地 Ollama 地址）；
-- 模型名称，必要时填写视觉模型；
+- 模型名称，可另填视觉模型和[摘要模型及预算](./Page-Agent-08-模型服务兼容性.md#对话摘要的窗口与输出)；
 - API Key；
 - 协议：OpenAI Chat Completions、OpenAI Responses 或 Claude Anthropic Messages；
 - 请求超时、上下文长度和思考级别等可选参数。

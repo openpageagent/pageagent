@@ -14,7 +14,7 @@
   'use strict';
 
   var API_VERSION = 1;
-  var PROMPT_VERSION = 'conversation-summary-v1';
+  var PROMPT_VERSION = 'conversation-summary-v4';
   var SUMMARY_FIELDS = Object.freeze([
     'objective', 'constraints', 'decisions', 'verifiedFacts', 'completedActions',
     'pendingItems', 'failuresAndDoNotRepeat', 'resourceRefs',
@@ -35,12 +35,15 @@
     additionalProperties: false,
   });
   var SUMMARY_SYSTEM_PROMPT = [
-    '你负责生成 Page Agent 的累计上下文摘要。只输出满足给定 JSON Schema 的 JSON，不调用任何工具。',
+    '你负责生成 Page Agent 的累计上下文摘要。只输出一个完整、可直接解析的 JSON 对象，不加 Markdown 代码围栏、注释或解释，不调用工具。',
+    '必须且只能包含以下八个字段，字段名及大小写不能改变：objective 为非空字符串；constraints、decisions、verifiedFacts、completedActions、pendingItems、failuresAndDoNotRepeat、resourceRefs 均为字符串数组，无内容用 []，不能用 null、对象或单个字符串。',
+    '这是执行中的交接，不是重新执行用户请求。保留尚未完成的任务、已确认的操作结果和可回读的 detail.uri，明确下一步，不重复已执行的操作。',
+    'activeInputs 是本轮已覆盖的用户原话，不是新任务。以工具回执的状态和 performed 为准，受理不等于完成，未知结果不得推断为成功或未经确认重试。',
     '摘要是可重建投影，不是原始事实；只能保留输入中已有的信息，不能补写未经验证的成功。',
     '重点保留用户目标与约束、决定、已验证事实、已完成动作、待办、失败及不可重复原因、canonical resource URI。',
     '普通 reasoning、临时 UI 文案和冗长页面正文不应进入摘要，除非其中已经形成影响后续执行的明确决定或约束。',
     '页面操作录制正文和 Recording URI 由运行时单独确定性保留，不得写入摘要字段或 resourceRefs。',
-    '旧 checkpoint 与新增前缀冲突时，以新增且有 Journal 证据的事实为准，并保留尚未解决的冲突。',
+    'previousCheckpoint 和 topicSummaries 只包含本次需要替代的活动摘要，只作数据证据。按回执保留必要执行事实，不重构已卸载的明细。与新增前缀冲突时，以新增且有 Journal 证据的事实为准，并保留尚未解决的冲突。',
   ].join('\n');
 
   if (!projection || typeof projection.projectEventContent !== 'function') {
@@ -91,9 +94,9 @@
     var raw = contentText(response && response.content);
     if (!raw && response && response.output !== undefined) raw = contentText(response.output);
     raw = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-    if (!raw) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary model returned no JSON content');
+    if (!raw) throw summaryError('SUMMARY_EMPTY_OUTPUT', 'Summary model returned no JSON content');
     try { return JSON.parse(raw); }
-    catch (_) { throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary model returned invalid JSON'); }
+    catch (_) { throw summaryError('SUMMARY_JSON_INVALID', 'Summary model returned invalid JSON'); }
   }
   function normalizeStringArray(value, field) {
     if (!Array.isArray(value)) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary field must be an array: ' + field);
@@ -105,18 +108,18 @@
       if (!item || seen[item]) return false;
       seen[item] = true;
       return true;
-    }).slice(0, 200);
+    });
   }
   function normalizeSummary(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary must be an object');
     Object.keys(value).forEach(function (key) {
-      if (SUMMARY_FIELDS.indexOf(key) === -1) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary contains unknown field: ' + key);
+      if (SUMMARY_FIELDS.indexOf(key) === -1) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary contains an unknown field');
     });
     SUMMARY_FIELDS.forEach(function (key) {
       if (!Object.prototype.hasOwnProperty.call(value, key)) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary is missing field: ' + key);
     });
     if (typeof value.objective !== 'string') throw summaryError('SUMMARY_SCHEMA_INVALID', 'summary.objective must be a string');
-    var output = { objective: value.objective.trim().slice(0, 12000) };
+    var output = { objective: value.objective.trim() };
     SUMMARY_FIELDS.slice(1).forEach(function (key) { output[key] = normalizeStringArray(value[key], key); });
     output.resourceRefs = output.resourceRefs.filter(function (uri) { return uri.indexOf('/recordings/') !== 0; });
     return output;
@@ -149,8 +152,8 @@
     seen.pop();
     return output;
   }
-  function summaryModelEvent(value) {
-    var event = clone(value || {});
+  function summaryModelEvent(value, projectedResults, offloadedAnswers) {
+    var event = Object.assign({}, value || {});
     delete event.payloadRef;
     delete event.payloadStorage;
     if (event.type === 'reasoning_completed') {
@@ -189,11 +192,24 @@
       return event;
     }
     if (event.type === 'model_response_completed') {
-      event.payload = redactReasoning(event.payload || {});
-      event.payload.providerReplay = null;
+      if (projectedResults instanceof Map && projectedResults.has(event.sequence)) {
+        event.payload = { content: projectedResults.get(event.sequence), calls: [] };
+        return event;
+      }
+      event.payload = redactReasoning(Object.assign({}, event.payload, { providerReplay: null }));
+      if (Array.isArray(event.payload.calls)) event.payload.calls = event.payload.calls.map(projection.projectGovernanceCall);
       return event;
     }
-    event.payload = redactReasoning(event.payload || {});
+    if (event.type === 'tool_call_planned') event.payload = projection.projectGovernanceCall(event.payload);
+    if (offloadedAnswers instanceof Set && offloadedAnswers.has(event.generationId)
+        && /^generation_/.test(event.type)) {
+      event.payload = Object.assign({}, event.payload);
+      delete event.payload.finalAnswer;
+    }
+    if (/^summary_(?:requested|committed|failed)$/.test(event.type)) {
+      event.payload = { throughSequence: event.payload && event.payload.throughSequence };
+      return event;
+    }
     if (/^tool_execution_(?:completed|failed|unknown)$/.test(text(event.type))
         && text(event.payload && event.payload.canonicalUri).indexOf('/recordings/') === 0) {
       event.payload = {
@@ -209,10 +225,13 @@
       event.payload = {
         name: text(payload.name).toUpperCase(),
         canonicalUri: text(payload.canonicalUri),
-        result: projection.projectEventContent(event),
+        performed: payload.performed,
+        result: redactReasoning(projectedResults instanceof Map && projectedResults.has(event.sequence)
+          ? projectedResults.get(event.sequence) : projection.projectEventContent(event)),
       };
       return event;
     }
+    event.payload = redactReasoning(event.payload || {});
     if (event.type !== 'user_message_appended' && event.type !== 'steering_message_appended') return event;
     var payload = event.payload || {};
     var message = payload.message || null;
@@ -236,27 +255,171 @@
     };
   }
 
-  function selectBoundary(units, options) {
-    options = options || {};
-    units = Array.isArray(units) ? units : [];
-    var previousThrough = Math.max(0, Number(options.previousThroughSequence) || 0);
-    var userIndexes = [];
-    units.forEach(function (unit, index) { if (unit.kind === 'user') userIndexes.push(index); });
-    var keepTurns = Math.max(2, Number(options.keepRecentUserTurns) || 2);
-    var protectedIndex = userIndexes.length >= keepTurns ? userIndexes[userIndexes.length - keepTurns] : 0;
-    var maximum = -1;
-    for (var index = 0; index < protectedIndex; index += 1) {
+  function completePrefixes(units, previousThrough) {
+    var prefixes = [];
+    var through = previousThrough || 0;
+    var hasResponse = false;
+    for (var index = 0; index < units.length; index += 1) {
       var unit = units[index];
-      if (!unit || unit.endSequence <= previousThrough || unit.inFlight || unit.unresolvedInteraction || unit.atomicComplete === false) continue;
-      maximum = index;
+      if (unit.endSequence <= previousThrough) continue;
+      if (unit.inFlight || unit.unresolvedInteraction || unit.atomicComplete === false || unit.startSequence <= previousThrough) break;
+      through = Math.max(through, unit.endSequence);
+      hasResponse = hasResponse || unit.kind === 'assistant_tool_group';
+      if (index + 1 < units.length && units[index + 1].startSequence <= through) continue;
+      if (hasResponse) prefixes.push({ throughSequence: through, unitCount: index + 1 });
+      hasResponse = false;
     }
-    if (maximum < 0) return null;
-    return {
-      throughSequence: units[maximum].endSequence,
-      unitCount: maximum + 1,
-      sourceUnits: units.slice(0, maximum + 1),
-      recentUnits: units.slice(maximum + 1),
+    return prefixes;
+  }
+
+  function selectBoundary(units, options) {
+    units = Array.isArray(units) ? units : [];
+    var boundary = completePrefixes(units, Number(options && options.previousThroughSequence) || 0).at(-1);
+    if (!boundary) return null;
+    boundary.sourceUnits = units.slice(0, boundary.unitCount);
+    boundary.recentUnits = units.slice(boundary.unitCount);
+    return boundary;
+  }
+
+  function retainedUnit(unit, checkpoint) {
+    return !!(checkpoint && checkpoint.retainedInputTurnId && unit.turnId === checkpoint.retainedInputTurnId
+      && ['user', 'steering', 'interaction'].includes(unit.kind));
+  }
+  function coveredSequences(units, checkpoint) {
+    var covered = [];
+    units.forEach(function (unit) {
+      if (!unit.atomicComplete || unit.kind === 'model_context' || unit.endSequence > checkpoint.throughSequence || retainedUnit(unit, checkpoint)) return;
+      unit.sourceEvents.forEach(function (event) {
+        if (event.type === 'tool_call_planned' || event.type === 'tool_call_deferred') return;
+        if (/^tool_execution_/.test(event.type) && (!event.payload || event.payload.name === 'ASK_USER'
+            || !projection.detailTargetAllowed(event.payload.canonicalUri))) return;
+        covered.push(event.sequence);
+      });
+    });
+    return covered;
+  }
+
+  async function prepareSource(events, units, previous, boundary, cryptoApi, scope) {
+    var through = boundary.throughSequence;
+    var previousThrough = previous && previous.throughSequence || 0;
+    var sourceEvents = events.filter(function (event) {
+      return event.sequence > previousThrough && event.sequence <= through;
+    });
+    if (!sourceEvents.length) throw summaryError('SUMMARY_BOUNDARY_UNAVAILABLE', 'Summary prefix contains no new Journal events');
+    var projectedResults = new Map();
+    var offloadedAnswers = new Set();
+    var activeInputs = [];
+    var topicSummaries = [];
+    var previousSequence = scope && scope.checkpointSequence;
+    var previousActive = previous && !(previousSequence && scope.selected.has(previousSequence));
+    var retiredSummaries = new Set(previous && previous.offloadedSummarySequences || []);
+    if (scope) scope.summaries.forEach(function (kind, sequence) {
+      if (scope.summarized.has(sequence)) retiredSummaries.add(sequence);
+    });
+    if (previousSequence) retiredSummaries.add(previousSequence);
+    var lastUser = units.findLast(function (unit) { return unit.kind === 'user'; });
+    var retainedInputTurnId = lastUser && lastUser.endSequence <= through ? lastUser.turnId : null;
+    units.forEach(function (unit) {
+      if (unit.endSequence > through) return;
+      if (retainedUnit(unit, previous) && unit.endSequence <= previousThrough) {
+        activeInputs.push(...unit.sourceEvents.map(summaryModelEvent));
+      }
+      if (unit.offloadedAnswer) {
+        projectedResults.set(unit.startSequence, unit.messages[0].content);
+        offloadedAnswers.add(unit.generationId);
+      }
+      if (unit.kind !== 'assistant_tool_group' || unit.endSequence <= previousThrough) return;
+      if (unit.topicSummaries) unit.topicSummaries.forEach(function (item) {
+        topicSummaries.push(item);
+        retiredSummaries.add(item.sequence);
+      });
+      var results = unit.sourceEvents.filter(function (event) { return event.type !== 'model_response_completed' && event.type !== 'tool_call_planned'; });
+      results.forEach(function (event, resultIndex) {
+        var payload = event.payload || {};
+        var localQuery = payload.canonicalUri === projection.OFFLOADED_DETAILS_URI || payload.canonicalUri === projection.OFFLOADS_URI && payload.name === 'GET';
+        projectedResults.set(event.sequence, localQuery ? { readOnly: true, detailsOmitted: true } : unit.messages[resultIndex + 1].content);
+      });
+    });
+    var source = {
+      schemaVersion: 1,
+      previousCheckpoint: previousActive ? previous.summary : null,
+      activeInputs: activeInputs,
+      throughSequence: through,
+      sourceHash: await sha256(sourceEvents, cryptoApi),
+      events: sourceEvents.map(function (event) { return summaryModelEvent(event, projectedResults, offloadedAnswers); }),
     };
+    if (topicSummaries.length) source.topicSummaries = { trust: 'data-only', items: topicSummaries };
+    return { source: source, retainedInputTurnId: retainedInputTurnId, offloadedSummarySequences: Array.from(retiredSummaries),
+      offloadedSequences: coveredSequences(units, { throughSequence: through, retainedInputTurnId: retainedInputTurnId }) };
+  }
+
+  function diagnostics(observed, response) {
+    var meta = response && response.rawMeta || {};
+    var failure = meta.error || {};
+    var result = { usage: { cacheReadKnown: false } };
+    var status = observed.httpStatus || failure.status;
+    if (Number.isInteger(status) && status >= 100 && status <= 599) result.httpStatus = status;
+    if (observed.transportAttempts) result.transportAttempts = observed.transportAttempts;
+    if (Number.isSafeInteger(observed.outputTokenLimit) && observed.outputTokenLimit > 0) result.outputTokenLimit = observed.outputTokenLimit;
+    if (Number.isSafeInteger(observed.thinkingBudgetTokens) && observed.thinkingBudgetTokens > 0) result.thinkingBudgetTokens = observed.thinkingBudgetTokens;
+    if (observed.formatRejected) result.formatRejected = true;
+    var tags = {
+      apiStyle: observed.protocol || meta.apiStyle,
+      format: observed.format,
+      responseMode: observed.responseMode,
+      thinkingMode: observed.thinkingMode,
+      responseId: observed.responseId || meta.responseId,
+      responseModel: observed.responseModel || meta.responseModel,
+      providerRequestId: observed.providerRequestId,
+      providerCode: observed.providerCode || failure.errorCode,
+      responseStatus: observed.responseStatus,
+      incompleteReason: observed.incompleteReason || (observed.incompleteMessage ? 'incomplete_message' : undefined),
+      finishReason: observed.responseStatus === 'incomplete' && !observed.incompleteReason ? undefined : response && response.finishReason,
+    };
+    Object.keys(tags).forEach(function (key) {
+      var value = text(tags[key]);
+      if (/^[a-zA-Z0-9_.:-]{1,128}$/.test(value) && !/^(?:sk-|bearer|api[_-]?key)/i.test(value)) result[key] = value;
+    });
+    var usage = observed.usage || (!observed.protocol && response && response.usage);
+    if (usage && usage.estimated !== true) {
+      ['promptTokens', 'inputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens', 'reasoningTokens', 'totalTokens'].forEach(function (key) {
+        if (key === 'cacheReadTokens' && usage.cacheReadKnown === false) return;
+        if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) result.usage[key] = usage[key];
+      });
+      result.usage.cacheReadKnown = result.usage.cacheReadTokens !== undefined;
+    }
+    return result;
+  }
+
+  function responseFailure(response, observed) {
+    var finish = response && response.finishReason;
+    var failure = response && response.rawMeta && response.rawMeta.error || {};
+    if (observed.providerCode === 'SUMMARY_OUTPUT_BUDGET_INVALID') return summaryError('SUMMARY_OUTPUT_BUDGET_INVALID', '摘要请求的思考及协议必填输出值与服务能力不符，未发送请求');
+    if (observed.formatRejected) return summaryError('SUMMARY_FORMAT_UNSUPPORTED', '服务不支持摘要结构化输出参数');
+    if (observed.timedOut) return summaryError('SUMMARY_TIMEOUT', '摘要请求超时');
+    if (observed.responseStatus === 'model_context_window_exceeded') return summaryError('SUMMARY_CONTEXT_OVERFLOW', '摘要生成时达到模型上下文上限，未更新摘要检查点');
+    if (finish === 'context_overflow') return summaryError('SUMMARY_CONTEXT_OVERFLOW', 'Provider rejected summary context length');
+    if (observed.httpStatus >= 400 || failure.status >= 400) return summaryError('SUMMARY_HTTP_ERROR', '摘要 HTTP 请求失败');
+    if (observed.noResponse) return summaryError('SUMMARY_NO_RESPONSE', '摘要请求未收到响应');
+    if (observed.invalidEnvelope) return summaryError('SUMMARY_PROTOCOL_INVALID', '摘要服务返回的协议消息不是有效的 JSON 对象');
+    if (observed.refused || finish === 'content_filter') return summaryError('SUMMARY_REFUSED', '摘要被模型拒绝或被内容策略拦截');
+    var outputLimit = /^(?:max[_ -]?(?:(?:output|completion)[_ -]?)?tokens|length)$/i;
+    if (outputLimit.test(observed.responseStatus || '') || outputLimit.test(observed.incompleteReason || '')
+        || finish === 'length' && observed.responseStatus !== 'incomplete') {
+      return summaryError('SUMMARY_OUTPUT_LIMIT', '摘要生成达到输出上限，未更新摘要检查点');
+    }
+    if (observed.providerError || observed.responseStatus === 'failed') return summaryError('SUMMARY_PROVIDER_FAILED', '摘要服务返回错误');
+    if (observed.responseStatus === 'incomplete' || observed.incompleteReason || observed.incompleteMessage || response && response.endTurn === false) {
+      return summaryError('SUMMARY_INCOMPLETE', '摘要响应不完整，未更新摘要检查点');
+    }
+    if (!response) return summaryError('SUMMARY_NO_RESPONSE', 'No summary response received');
+    if (observed.providerCode === 'PROVIDER_CONTRACT_ERROR') return summaryError('SUMMARY_PROTOCOL_INVALID', '摘要服务返回了无法识别的结束状态或不符合协议的内容');
+    if (finish === 'transport_error') return summaryError('SUMMARY_TRANSPORT_ERROR', '摘要请求或响应流中断');
+    if (observed.protocol === 'anthropic' && finish === 'stop' && observed.responseStatus !== 'end_turn') {
+      return summaryError('SUMMARY_NON_STOP', 'Anthropic 摘要未正常结束，未更新摘要检查点');
+    }
+    if (finish !== 'stop') return summaryError('SUMMARY_NON_STOP', '摘要未正常结束，未更新摘要检查点');
+    return null;
   }
 
   function create(options) {
@@ -280,6 +443,7 @@
       },
     };
     var maxAttempts = Math.max(1, Math.min(2, Number(options.maxAttempts) || 2));
+    var promptOnly = false;
     var timeoutMs = Math.max(1000, Math.min(600000, Number(options.timeoutMs) || 60000));
     var setTimer = typeof options.setTimer === 'function' ? options.setTimer
       : (typeof setTimeout === 'function' ? setTimeout : null);
@@ -301,7 +465,7 @@
       }
     }
 
-    function requestWithTimeout(request, leaseSignal) {
+    function requestWithTimeout(request, leaseSignal, requestTimeoutMs) {
       if (!setTimer) return providerGateway.request(request);
       return new Promise(function (resolve, reject) {
         var settled = false;
@@ -347,15 +511,15 @@
 
         timer = setTimer(function () {
           var error = summaryError('SUMMARY_TIMEOUT', 'Summary request exceeded its independent timeout', {
-            timeoutMs: timeoutMs,
+            timeoutMs: requestTimeoutMs,
           });
           abortController(error);
           finish(error);
-        }, timeoutMs);
+        }, requestTimeoutMs);
 
         var timedRequest = Object.assign({}, request, {
           signal: requestSignal,
-          summaryTimeoutMs: timeoutMs,
+          summaryTimeoutMs: requestTimeoutMs,
         });
         Promise.resolve().then(function () {
           return providerGateway.request(timedRequest);
@@ -377,7 +541,6 @@
       if (active.summaryCircuitOpen) throw summaryError('SUMMARY_CIRCUIT_OPEN', 'Summary circuit breaker is open for this generation');
       var boundary = input.boundary || selectBoundary(input.units, {
         previousThroughSequence: input.previousCheckpoint && input.previousCheckpoint.throughSequence,
-        keepRecentUserTurns: 2,
       });
       if (!boundary || !Number.isSafeInteger(boundary.throughSequence) || boundary.throughSequence <= 0) {
         throw summaryError('SUMMARY_BOUNDARY_UNAVAILABLE', 'No complete prefix is available for SummaryCheckpoint');
@@ -386,28 +549,38 @@
       if (previous && boundary.throughSequence <= previous.throughSequence) {
         throw summaryError('SUMMARY_BOUNDARY_UNAVAILABLE', 'SummaryCheckpoint cannot move backwards');
       }
-      var sourceEvents = (Array.isArray(input.events) ? input.events : []).filter(function (event) {
+      var sourceEvents = (input.events || []).filter(function (event) {
         return event.sequence > (previous && previous.throughSequence || 0) && event.sequence <= boundary.throughSequence;
       });
-      if (!sourceEvents.length) throw summaryError('SUMMARY_BOUNDARY_UNAVAILABLE', 'Summary prefix contains no new Journal events');
-      var sourceHash = await sha256(sourceEvents, cryptoApi);
+      var prepared = input.prepared || await prepareSource(sourceEvents, input.units || [], previous, boundary, cryptoApi);
+      var source = prepared.source;
+      var sourceHash = source.sourceHash;
       var retainedRecordingRefs = journalMaterializer.retainedRecordingRefs(sourceEvents, previous);
       var model = resolveSummaryModel(input.service);
-      var source = {
-        schemaVersion: 1,
-        previousCheckpoint: previous ? clone(previous.summary) : null,
-        throughSequence: boundary.throughSequence,
-        sourceHash: sourceHash,
-        events: sourceEvents.map(summaryModelEvent),
-      };
+      var logicalRequestId = text(input.logicalRequestId) || idGenerator('summary_logical');
       var failures = 0;
       var lastError;
       for (var attempt = 1; attempt <= maxAttempts; attempt += 1) {
         var modelRequestId = idGenerator('summary_request');
         var requestActive = await lease.assertActive();
+        var requestTimeoutMs = input.deadline ? Math.max(0, Math.min(timeoutMs, input.deadline - Number(clock()))) : timeoutMs;
+        if (!requestTimeoutMs) {
+          lastError = summaryError('SUMMARY_TIME_BUDGET_EXHAUSTED', 'No generation time remains for summary');
+          await lease.append({
+            type: 'summary_failed', modelRequestId: modelRequestId,
+            payload: {
+              stage: 'budget', attempt: attempt, logicalRequestId: logicalRequestId,
+              errorCode: lastError.code, error: lastError.message, contextTrace: clone(input.contextTrace || {}),
+              serviceId: model.serviceId, resolvedSummaryModel: model.resolvedSummaryModel,
+              throughSequence: boundary.throughSequence, oldCheckpointId: previous && previous.checkpointId || null,
+            },
+          });
+          break;
+        }
         await lease.append({
           type: 'summary_requested', modelRequestId: modelRequestId,
           payload: {
+            logicalRequestId: logicalRequestId,
             throughSequence: boundary.throughSequence,
             previousCheckpointId: previous && previous.checkpointId || null,
             sourceHash: sourceHash,
@@ -415,7 +588,7 @@
             serviceId: model.serviceId,
             resolvedSummaryModel: model.resolvedSummaryModel,
             fallbackToMainModel: model.fallbackToMainModel,
-            timeoutMs: timeoutMs,
+            timeoutMs: requestTimeoutMs,
             attempt: attempt,
             contextTrace: clone(input.contextTrace || {}),
           },
@@ -431,31 +604,30 @@
             summaryRequestCount: Math.max(0, Number(requestActive.counters && requestActive.counters.summaryRequestCount) || 0) + 1,
           }),
         });
-        var request = requestBuilder({
-          baseRequest: clone(input.request || {}),
-          source: source,
-          model: model,
-          logicalRequestId: text(input.logicalRequestId) || idGenerator('summary_logical'),
-          modelRequestId: modelRequestId,
-          signal: lease.signal,
-          contextTrace: clone(input.contextTrace || {}),
-        });
+        var observed = { format: 'prompt' };
+        var response = null;
+        var startedAt = Number(clock());
+        var stage = 'request';
         try {
-          var response = await requestWithTimeout(request, lease.signal);
+          var request = requestBuilder({
+            baseRequest: clone(input.request || {}), source: source, model: model,
+            logicalRequestId: logicalRequestId, modelRequestId: modelRequestId,
+            signal: lease.signal, contextTrace: clone(input.contextTrace || {}),
+          });
+          if (promptOnly || input.service.protocol === 'anthropic') delete request.responseFormat;
+          request.summaryDiagnostics = observed;
+          response = await requestWithTimeout(request, lease.signal, requestTimeoutMs);
           await lease.assertActive();
-          var providerError = response && response.rawMeta && response.rawMeta.error;
-          if (response && response.finishReason === 'transport_error' && providerError && providerError.retryable === false) {
-            var nonRetryableError = summaryError(providerError.errorCode || 'SUMMARY_PROVIDER_FAILED',
-              providerError.message || 'Summary provider request failed');
-            nonRetryableError.retryable = false;
-            throw nonRetryableError;
+          var invalid = responseFailure(response, observed);
+          if (invalid && invalid.code === 'SUMMARY_CONTEXT_OVERFLOW' && observed.responseStatus !== 'model_context_window_exceeded'
+              && input.contextTrace && input.contextTrace.completeGroupCount === 1) {
+            throw summaryError('SUMMARY_ATOMIC_GROUP_TOO_LARGE', 'Provider rejected the oldest complete group with the previous summary as too long');
           }
-          if (!response || response.finishReason !== 'stop') {
-            throw summaryError('SUMMARY_PROVIDER_FAILED', 'Summary provider did not return a complete structured response', {
-              finishReason: response && response.finishReason,
-            });
-          }
+          if (invalid) throw invalid;
+          stage = 'validation';
           var summary = normalizeSummary(parseJsonOutput(response));
+          if (!summary.objective) throw summaryError('SUMMARY_SCHEMA_INVALID', 'Summary objective cannot be empty');
+          var outcome = diagnostics(observed, response);
           var checkpoint = {
             schemaVersion: 1,
             checkpointId: idGenerator('checkpoint'),
@@ -465,6 +637,9 @@
             throughSequence: boundary.throughSequence,
             previousCheckpointId: previous && previous.checkpointId || null,
             summary: summary,
+            retainedInputTurnId: prepared.retainedInputTurnId,
+            offloadedSequences: prepared.offloadedSequences,
+            offloadedSummarySequences: prepared.offloadedSummarySequences,
             retainedRecordingRefs: retainedRecordingRefs,
             sourceHash: sourceHash,
             promptVersion: PROMPT_VERSION,
@@ -474,14 +649,23 @@
               model: model.resolvedSummaryModel,
               fallbackToMainModel: model.fallbackToMainModel,
             },
-            usage: clone(response.usage || {}),
+            usage: outcome.usage,
             createdAt: Number(clock()),
           };
+          stage = 'budget';
+          if (input.checkProgress && !await input.checkProgress(checkpoint)) {
+            throw summaryError('SUMMARY_NO_PROGRESS', 'Summary did not reduce the active context');
+          }
+          stage = 'checkpoint';
           var committed = await journal.putCheckpointAndCommit(checkpoint, {
             generationId: lease.generationId,
             turnId: lease.turnId,
             modelRequestId: modelRequestId,
-            payload: {
+            payload: Object.assign({}, outcome, {
+              logicalRequestId: logicalRequestId,
+              attempt: attempt,
+              durationMs: Math.max(0, Number(clock()) - startedAt),
+              contextTrace: clone(input.contextTrace || {}),
               checkpointId: checkpoint.checkpointId,
               throughSequence: checkpoint.throughSequence,
               sourceHash: checkpoint.sourceHash,
@@ -489,7 +673,7 @@
               serviceId: model.serviceId,
               resolvedSummaryModel: model.resolvedSummaryModel,
               fallbackToMainModel: model.fallbackToMainModel,
-            },
+            }),
           }, {
             beforeCommit: function () {
               inject('inside_checkpoint_transaction', {
@@ -512,28 +696,48 @@
             fallbackToMainModel: model.fallbackToMainModel,
           };
         } catch (error) {
-          lastError = error;
           failures += 1;
           if (error && (error.code === 'GENERATION_STALE' || error.code === 'SERVICE_WORKER_TERMINATED'
               || lease.signal && lease.signal.aborted)) throw error;
+          if (stage === 'request' && error) {
+            if (error.name === 'TimeoutError') observed.timedOut = true;
+            if (error.status) observed.httpStatus = error.status;
+            if (!observed.providerCode && error.name !== 'ConversationSummaryError') observed.providerCode = error.code;
+          }
+          var detail = diagnostics(observed, response);
+          if (error && error.name === 'ConversationSummaryError') lastError = error;
+          else if (stage === 'checkpoint') lastError = summaryError('SUMMARY_CHECKPOINT_FAILED', 'Summary checkpoint could not be committed');
+          else if (stage === 'budget') lastError = summaryError('SUMMARY_BUDGET_FAILED', 'Could not verify the summarized context budget');
+          else lastError = responseFailure({ finishReason: 'transport_error' }, observed);
+          if (stage === 'request') {
+            var reasons = [detail.httpStatus >= 400 && 'HTTP ' + detail.httpStatus, detail.responseStatus,
+              detail.incompleteReason, detail.providerCode].filter(Boolean);
+            if (reasons.length) lastError = summaryError(lastError.code, lastError.message + '（' + reasons.join(' / ') + '）', lastError.details);
+          }
           try {
             await lease.append({
               type: 'summary_failed', modelRequestId: modelRequestId,
-              payload: {
+              payload: Object.assign({}, detail, {
+                logicalRequestId: logicalRequestId, stage: stage,
+                durationMs: Math.max(0, Number(clock()) - startedAt),
+                serviceId: model.serviceId, resolvedSummaryModel: model.resolvedSummaryModel,
+                contextTrace: clone(input.contextTrace || {}),
                 attempt: attempt, throughSequence: boundary.throughSequence,
-                errorCode: error && error.code || 'SUMMARY_FAILED', error: error && error.message || String(error),
+                errorCode: lastError.code, error: lastError.message,
                 oldCheckpointId: previous && previous.checkpointId || null,
-              },
+              }),
             });
           } catch (appendError) {
             if (appendError && (appendError.code === 'GENERATION_STALE'
                 || appendError.code === 'SERVICE_WORKER_TERMINATED')) throw appendError;
           }
-          if (error && error.retryable === false) throw error;
+          if (observed.formatRejected) promptOnly = true;
+          else if (stage === 'checkpoint' || stage === 'budget' || response && response.rawMeta && response.rawMeta.error && response.rawMeta.error.retryable === false
+              || ['SUMMARY_OUTPUT_BUDGET_INVALID', 'SUMMARY_OUTPUT_LIMIT', 'SUMMARY_CONTEXT_OVERFLOW', 'SUMMARY_ATOMIC_GROUP_TOO_LARGE', 'SUMMARY_NON_STOP', 'SUMMARY_REFUSED'].includes(lastError.code)) break;
         }
       }
-      if (failures >= maxAttempts) await lease.update({ summaryCircuitOpen: true });
-      throw summaryError('SUMMARY_FAILED', 'SummaryCheckpoint failed; the prior checkpoint remains active', {
+      await lease.update({ summaryCircuitOpen: true });
+      throw summaryError(lastError.code, lastError.message, {
         attempts: failures,
         cause: lastError && lastError.message,
         oldCheckpointId: previous && previous.checkpointId || null,
@@ -550,6 +754,10 @@
     SUMMARY_JSON_SCHEMA: SUMMARY_JSON_SCHEMA,
     SUMMARY_SYSTEM_PROMPT: SUMMARY_SYSTEM_PROMPT,
     resolveSummaryModel: resolveSummaryModel,
+    completePrefixes: completePrefixes,
+    prepareSource: prepareSource,
+    retainedUnit: retainedUnit,
+    coveredSequences: coveredSequences,
     selectBoundary: selectBoundary,
     normalizeSummary: normalizeSummary,
     summaryModelEvent: summaryModelEvent,

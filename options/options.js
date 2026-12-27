@@ -967,7 +967,7 @@
     if (pluginController) states.push(pluginController.getState());
     if (currentSection === 'mcp') {
       states.push({
-        dirty: mcpSettingsDirty || mcpLocalDirectoryDirty || mcpArpPermissionsDirty
+        dirty: mcpSettingsDirty || mcpArpPermissionsDirty
           || mcpActionDrawer === 'client' && $('#mcp-client-name').value.trim() !== mcpClientNameBeforeEdit,
         busy: mcpSettingsSaving || mcpEnabledUpdating,
       });
@@ -1534,6 +1534,8 @@
         not_controllable: '当前不允许本扩展控制代理（可能受浏览器策略限制）',
       };
       element.textContent = (labels[status.levelOfControl] || '代理控制状态未知')
+        + (status.environmentProxy ? '；容器代理已配置，手动配置仅保存' : '')
+        + (status.environmentProxy && status.incognitoAllowed === false ? '；无痕窗口需在扩展详情中单独允许 Page Agent' : '')
         + '；' + (status.scope === 'regular' ? '普通浏览器配置' : '无痕浏览器配置')
         + '；当前模式：' + status.mode + '；流程规则：' + status.activeRules + ' 条'
         + '；刷新时间：' + new Date().toLocaleTimeString();
@@ -1844,7 +1846,6 @@
   var mcpDraftRevision = null;
   var mcpSettingsSaving = false;
   var mcpEnabledUpdating = false;
-  var mcpLocalDirectoryDirty = false;
   var mcpExtensionDir = '';
   var mcpRunTabMode = 'reuseOpenTab';
   var mcpWsPort = 9999;
@@ -1941,7 +1942,7 @@
     }
   }
   function resetMcpEditorDraft() {
-    mcpSettingsDirty = false; mcpDesktopDirty = false; mcpDraftRevision = null; mcpLocalDirectoryDirty = false;
+    mcpSettingsDirty = false; mcpDesktopDirty = false; mcpDraftRevision = null;
     mcpArpPermissionsDirty = false; mcpArpPermissionsRevision = null;
     mcpDiskSequence += 1; mcpEnvironmentSequence += 1;
     mcpDiskRefreshing = false; mcpEnvironmentRefreshing = false;
@@ -1954,7 +1955,7 @@
   }
   async function confirmMcpEditorChange() {
     if (mcpSettingsSaving || mcpEnabledUpdating) return false;
-    return !(mcpSettingsDirty || mcpLocalDirectoryDirty || mcpArpPermissionsDirty)
+    return !(mcpSettingsDirty || mcpArpPermissionsDirty)
       || await confirmUnsavedChanges();
   }
   async function collapseMcpEditor() {
@@ -1970,32 +1971,24 @@
   }
   $('#btn-mcp-cancel-settings').addEventListener('click', collapseMcpEditor);
   function resetMcpDirectoryForm() {
-    mcpLocalDirectoryDirty = false;
     mcpEditingWorkspace = null;
     mcpSelectedWorkspaceId = '';
     mcpDirectoryPermissions = { read: false, write: false, execute: false };
     $('#mcp-local-directory-form').reset();
     $('#mcp-local-directory-form').classList.add('hidden');
-    $('#btn-mcp-local-directory-add').setAttribute('aria-expanded', 'false');
   }
   function fillMcpDirectoryForm(workspace) {
     mcpEditingWorkspace = workspace ? clonePlain(workspace) : null;
     mcpSelectedWorkspaceId = workspace ? workspace.id : '';
     mcpDirectoryPermissions = workspace ? clonePlain(workspace.permissions) : { read: false, write: false, execute: false };
-    var startup = workspace && workspace.kind === 'startup';
-    $('#mcp-directory-form-title').textContent = workspace ? '编辑目录 · ' + workspace.alias : '新增目录';
+    $('#mcp-directory-form-title').textContent = workspace ? '目录 · ' + workspace.alias : '目录详情';
     $('#mcp-local-working-directory').value = workspace ? workspace.path || workspace.resolvedPath || '' : '';
-    $('#mcp-local-working-directory').readOnly = !!startup;
+    $('#mcp-local-working-directory').readOnly = true;
     $('#mcp-new-workspace-alias').value = workspace ? workspace.alias : '';
-    $('#mcp-new-workspace-alias').readOnly = !!startup;
-    $('#mcp-new-workspace-alias').placeholder = workspace ? '留空保留当前别名' : '留空使用目录名称';
-    $('#mcp-workspace-read-hint').classList.toggle('hidden', !startup);
-    $('#btn-mcp-local-directory-delete').classList.toggle('hidden', !workspace || startup);
-    $('#btn-mcp-local-directory-add').setAttribute('aria-expanded', String(!workspace));
+    $('#mcp-new-workspace-alias').readOnly = true;
   }
   async function openMcpDirectoryForm(workspace) {
     if (!mcpConnection || mcpSettingsSaving || mcpEnabledUpdating) return;
-    if (mcpLocalDirectoryDirty && !await confirmUnsavedChanges()) return;
     resetMcpDirectoryForm();
     fillMcpDirectoryForm(workspace);
     $('#mcp-local-directory-form').classList.remove('hidden');
@@ -2004,35 +1997,17 @@
     $('#mcp-local-working-directory').focus({ preventScroll: true });
     $('#mcp-local-directory-form').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
-  function mcpDirectoryPathChanged() {
-    return !!(mcpEditingWorkspace && mcpEditingWorkspace.kind === 'custom'
-      && $('#mcp-local-working-directory').value.trim() !== mcpEditingWorkspace.path);
-  }
   function updateMcpDirectoryControls() {
     var workspace = mcpEditingWorkspace;
-    var pathChanged = mcpDirectoryPathChanged();
-    var awaitingPath = !workspace || workspace.needsAuthorization && !workspace.lastResolvedPath;
     $all('#mcp-workspace-controls input').forEach(function (checkbox) {
       var permission = checkbox.dataset.permission;
-      checkbox.checked = !pathChanged && mcpDirectoryPermissions[permission];
-      checkbox.disabled = !mcpConnection || mcpSettingsSaving || mcpEnabledUpdating || awaitingPath || pathChanged
-        || workspace && workspace.kind === 'startup' && permission === 'read';
+      checkbox.checked = !!mcpDirectoryPermissions[permission];
+      checkbox.disabled = true;
     });
-    $('#mcp-directory-form-hint').textContent = !workspace ? '先保存目录，待服务端确认实际路径后，再设置权限并保存。'
-      : pathChanged ? '路径已修改，保存后将关闭原有权限；确认新路径后，请重新授权。'
-        : workspace.state === 'invalid' ? '服务端无法访问此目录，请检查路径与服务端文件权限。'
-          : awaitingPath ? '请先连接服务端确认实际路径，再设置权限并保存。'
-            : workspace.needsAuthorization || workspace.state === 'changed' ? '权限已关闭，请确认实际路径，重新设置权限并保存。'
-              : workspace.state === 'unverified' ? '连接服务端后自动确认目录，已保存的权限将在确认后生效。'
-                : workspace.kind === 'startup' ? '工作目录的路径和别名由服务端提供，读取权限默认开启。' : '修改路径并保存会关闭该目录的全部权限，需要重新授权。';
-  }
-  function markMcpDirectoryDirty() {
-    var directory = $('#mcp-local-working-directory').value.trim(), alias = $('#mcp-new-workspace-alias').value.trim();
-    mcpLocalDirectoryDirty = mcpEditingWorkspace
-      ? mcpDirectoryPathChanged() || mcpEditingWorkspace.kind === 'custom' && !!alias && alias !== mcpEditingWorkspace.alias
-        || ['read', 'write', 'execute'].some(function (permission) { return mcpDirectoryPermissions[permission] !== mcpEditingWorkspace.permissions[permission]; })
-      : !!(directory || alias);
-    updateMcpSaveSettingsButton();
+    $('#mcp-directory-form-hint').textContent = !workspace ? ''
+      : workspace.state === 'invalid' ? '服务端无法访问此目录。'
+        : workspace.state === 'changed' ? '实际路径已变化，请在服务端重新确认授权。'
+          : workspace.state === 'unverified' ? '当前为缓存信息，连接服务端后同步。' : '由服务端配置，当前客户端只读。';
   }
   function renderMcpArpPermissions() {
     if (mcpArpPermissionsDirty) return;
@@ -2088,8 +2063,10 @@
     $('#drawer-content').scrollTop = 0;
     $('#btn-mcp-local-directory-add').focus({ preventScroll: true });
   });
-  $('#btn-mcp-local-directory-add').addEventListener('click', function () {
-    openMcpDirectoryForm();
+  $('#btn-mcp-local-directory-add').addEventListener('click', async function () {
+    if (!mcpConnection) return;
+    try { await chrome.tabs.create({ url: globalThis.OptionsServerConfigController.connectionUrl(mcpConnection) }); }
+    catch (error) { toast(error.message, true); }
   });
   $('#btn-mcp-local-directory-cancel').addEventListener('click', function () {
     var workspace = mcpEditingWorkspace;
@@ -2226,7 +2203,7 @@
     var selectedWorkspace = workspaces.find(function (workspace) { return workspace.id === mcpSelectedWorkspaceId; });
     if (mcpSelectedWorkspaceId && !selectedWorkspace) {
       resetMcpDirectoryForm();
-    } else if (selectedWorkspace && !mcpLocalDirectoryDirty && JSON.stringify(selectedWorkspace) !== JSON.stringify(mcpEditingWorkspace)) {
+    } else if (selectedWorkspace && JSON.stringify(selectedWorkspace) !== JSON.stringify(mcpEditingWorkspace)) {
       fillMcpDirectoryForm(selectedWorkspace);
     }
     var directoryFormOpen = !$('#mcp-local-directory-form').classList.contains('hidden');
@@ -2239,7 +2216,7 @@
     var focusedId = focusedCard && focusedCard.dataset.workspaceId;
     var focusedCopy = focused && focused.matches('[data-action="copy-id"]');
     list.replaceChildren();
-    if (!workspaces.length && !directoryFormOpen) list.innerHTML = '<div class="placeholder">暂无目录，点击「新增目录」添加</div>';
+    if (!workspaces.length && !directoryFormOpen) list.innerHTML = '<div class="placeholder">暂无服务端目录授权</div>';
     workspaces.forEach(function (workspace) {
       var selected = workspace.id === mcpSelectedWorkspaceId;
       var card = document.createElement('div'); card.setAttribute('role', 'button'); card.tabIndex = 0;
@@ -2254,9 +2231,10 @@
       var end = document.createElement('span'); end.className = 'item-card-end';
       end.insertAdjacentHTML('beforeend', itemIdHtml(workspace.id));
       var state = workspace.needsAuthorization && workspace.state !== 'invalid' ? '待授权'
-        : ({ ready: '已确认', invalid: '目录无效', changed: '待授权', unverified: '待确认' })[workspace.state] || '待确认';
+        : workspace.state === 'ready' && !Object.values(workspace.effectivePermissions || {}).some(Boolean) ? '未授权'
+          : ({ ready: '已授权', invalid: '目录无效', changed: '待授权', unverified: '缓存' })[workspace.state] || '待确认';
       var badge = document.createElement('span');
-      badge.className = 'badge' + (workspace.state === 'invalid' ? ' status-failed' : state === '已确认' ? ' on' : '');
+      badge.className = 'badge' + (workspace.state === 'invalid' ? ' status-failed' : state === '已授权' ? ' on' : '');
       badge.textContent = state;
       end.append(badge); card.append(summary, end); list.appendChild(card);
     });
@@ -2266,29 +2244,6 @@
       else focusMcpDirectoryAction();
     }
   }
-  $('#btn-mcp-local-directory-delete').addEventListener('click', async function () {
-    var workspace = mcpEditingWorkspace;
-    if (!workspace || workspace.kind !== 'custom' || mcpSettingsSaving || mcpEnabledUpdating) return;
-    if (!await confirmSettingsAction('删除此目录配置并取消其请求；不会删除磁盘文件。', '删除目录配置', '删除')) return;
-    if (!mcpEditingWorkspace || mcpEditingWorkspace.id !== workspace.id
-      || mcpEditingWorkspace.connectionId !== workspace.connectionId || mcpSettingsSaving || mcpEnabledUpdating) return;
-    var uri = mcpConnectionUri(workspace.connectionId) + '/workspaces/' + resourceSegment(workspace.id);
-    var precondition = mcpMutationOptions({ ifMatch: '"mcp-' + workspace.configRevision + '"' });
-    mcpEnabledUpdating = true;
-    updateMcpSaveSettingsButton();
-    try {
-      await resourceClient.authorizedDelete(uri, precondition);
-      resetMcpDirectoryForm();
-      renderMcpWorkspaceList(mcpConnection);
-      var updated = await updateMCPStatus();
-      advanceMcpDraftRevision(workspace.configRevision, updated);
-    } catch (error) { toast(resourceErrorText(error), true); }
-    finally {
-      mcpEnabledUpdating = false;
-      updateMcpSaveSettingsButton();
-      if ($('#mcp-local-directory-form').classList.contains('hidden')) focusMcpDirectoryAction();
-    }
-  });
   $('#mcp-connections-list').addEventListener('click', async function (event) {
     var card = event.target.closest('.mcp-connection-card');
     if (!card || mcpSettingsSaving || mcpEnabledUpdating) return;
@@ -2410,7 +2365,7 @@
   });
   $('#btn-mcp-pair').addEventListener('click', function () {
     if (!mcpConnection || mcpSettingsSaving || mcpEnabledUpdating) return;
-    if (mcpSettingsDirty || mcpLocalDirectoryDirty || mcpArpPermissionsDirty) { toast('请先保存连接和权限设置，再配对', true); return; }
+    if (mcpSettingsDirty || mcpArpPermissionsDirty) { toast('请先保存连接和权限设置，再配对', true); return; }
     $('#mcp-pair-target').value = (mcpConnection.alias || '服务端') + ' · ' + mcpConnection.url;
     $('#mcp-pair-form').dataset.connectionId = mcpConnection.id;
     $('#mcp-pair-form').dataset.ifMatch = '"mcp-' + mcpConnection.configRevision + '"';
@@ -2421,7 +2376,7 @@
     event.preventDefault();
     if (!mcpConnection || mcpActionDrawer !== 'pair' || mcpSettingsSaving || mcpEnabledUpdating) return;
     if ($('#mcp-pair-form').dataset.connectionId !== mcpConnection.id) { toast('连接已变化，请重新打开配对', true); return; }
-    if (mcpSettingsDirty || mcpLocalDirectoryDirty || mcpArpPermissionsDirty) { toast('请先保存连接和权限设置，再配对', true); return; }
+    if (mcpSettingsDirty || mcpArpPermissionsDirty) { toast('请先保存连接和权限设置，再配对', true); return; }
     var password = $('#mcp-pair-password').value; $('#mcp-pair-password').value = '';
     if (!password) { toast('请输入配对密码', true); return; }
     var paired = false;
@@ -2565,10 +2520,7 @@
     $('#btn-mcp-arp-permissions-save').disabled = !hasConnection || !mcpArpPermissionsDirty || mcpSettingsSaving || mcpEnabledUpdating;
     $('#mcp-local-working-directory').disabled = mcpSettingsSaving || mcpEnabledUpdating;
     $('#mcp-new-workspace-alias').disabled = mcpSettingsSaving || mcpEnabledUpdating;
-    $('#btn-mcp-local-directory-save').disabled = !mcpConnection || !mcpLocalDirectoryDirty
-      || !(mcpEditingWorkspace && mcpEditingWorkspace.kind === 'startup') && !$('#mcp-local-working-directory').value.trim()
-      || mcpSettingsSaving || mcpEnabledUpdating;
-    ['#btn-mcp-permissions', '#btn-mcp-local-directory-add', '#btn-mcp-local-directory-cancel', '#btn-mcp-local-directory-delete'].forEach(function (selector) {
+    ['#btn-mcp-permissions', '#btn-mcp-local-directory-add', '#btn-mcp-local-directory-cancel'].forEach(function (selector) {
       $(selector).disabled = !hasConnection || mcpSettingsSaving || mcpEnabledUpdating;
     });
     $all('#mcp-workspace-list .mcp-workspace-card').forEach(function (card) {
@@ -2598,7 +2550,7 @@
 
   function joinMcpPath(baseDir, relativePath) {
     var base = String(baseDir || '').trim();
-    if (!base) return '/path/to/page-agent-extension/' + relativePath;
+    if (!base) return '/path/to/page-agent-server/' + relativePath;
     var separator = base.indexOf('\\') >= 0 ? '\\' : '/';
     return base.replace(/[\\/]+$/, '') + separator + relativePath.split('/').join(separator);
   }
@@ -3062,50 +3014,7 @@
     markMcpSettingsDirty();
   });
 
-  ['#mcp-local-working-directory', '#mcp-new-workspace-alias'].forEach(function (selector) {
-    $(selector).addEventListener('input', markMcpDirectoryDirty);
-  });
-  $all('#mcp-workspace-controls input').forEach(function (checkbox) {
-    checkbox.addEventListener('change', function () {
-      mcpDirectoryPermissions[checkbox.dataset.permission] = checkbox.checked;
-      markMcpDirectoryDirty();
-    });
-  });
-
-  $('#mcp-local-directory-form').addEventListener('submit', async function (event) {
-    event.preventDefault();
-    if (!mcpConnection || !mcpLocalDirectoryDirty || mcpSettingsSaving || mcpEnabledUpdating) return;
-    var directory = $('#mcp-local-working-directory').value.trim();
-    var editing = mcpEditingWorkspace;
-    var startup = editing && editing.kind === 'startup';
-    if (!startup && !directory) { toast('目录路径不能为空', true); return; }
-    var previousRevision = mcpConnection.configRevision;
-    var body = {};
-    if (!startup) {
-      body.path = directory;
-      var alias = $('#mcp-new-workspace-alias').value.trim(); if (alias) body.alias = alias;
-    }
-    if (editing) body.permissions = mcpDirectoryPathChanged() ? { read: false, write: false, execute: false } : clonePlain(mcpDirectoryPermissions);
-    mcpEnabledUpdating = true;
-    updateMcpSaveSettingsButton();
-    var uri = mcpConnectionUri(mcpConnection.id) + '/workspaces';
-    var saved;
-    try {
-      saved = resourceData(await (editing
-        ? resourceClient.authorizedPatch(uri + '/' + resourceSegment(editing.id), body, mcpMutationOptions({ ifMatch: '"mcp-' + editing.configRevision + '"' }))
-        : resourceClient.authorizedPost(uri, body, mcpMutationOptions())));
-      resetMcpDirectoryForm();
-      renderMcpWorkspaceList(mcpConnection);
-      toast(editing ? '目录及权限已保存' : '目录已新增，确认实际路径后可设置权限并保存');
-      var updated = await updateMCPStatus();
-      advanceMcpDraftRevision(previousRevision, updated);
-    } catch (error) { toast(resourceErrorText(error), true); }
-    finally {
-      mcpEnabledUpdating = false;
-      updateMcpSaveSettingsButton();
-      if (saved) focusMcpDirectoryAction(saved);
-    }
-  });
+  $('#mcp-local-directory-form').addEventListener('submit', function (event) { event.preventDefault(); });
 
   $('#mcp-url').addEventListener('input', function () {
     markMcpSettingsDirty();
@@ -3120,7 +3029,7 @@
   mcpSaveSettingsButton.addEventListener('click', async function () {
     if (!mcpConnection || mcpSettingsSaving || mcpEnabledUpdating) return;
     if (!mcpSettingsDirty && !mcpCreating) {
-      if (mcpLocalDirectoryDirty || mcpArpPermissionsDirty) toast('权限有未保存的修改，请先保存权限', true);
+      if (mcpArpPermissionsDirty) toast('权限有未保存的修改，请先保存权限', true);
       else collapseMcpEditor();
       return;
     }
@@ -3158,7 +3067,7 @@
     }
     try {
       await patchMcpConnection(patch);
-      if (mcpLocalDirectoryDirty || mcpArpPermissionsDirty) { toast('连接设置已保存；权限有未保存的修改，请继续保存权限'); return; }
+      if (mcpArpPermissionsDirty) { toast('连接设置已保存；权限有未保存的修改，请继续保存权限'); return; }
       resetMcpEditorDraft();
       mcpSettingsSaving = false;
       updateMcpSaveSettingsButton();
@@ -3235,7 +3144,7 @@
     }
     if (mcpPermissionsOpen) {
       if (mcpSettingsSaving || mcpEnabledUpdating) return false;
-      if (!discard && (mcpLocalDirectoryDirty || mcpArpPermissionsDirty) && !await confirmUnsavedChanges()) return false;
+      if (!discard && mcpArpPermissionsDirty && !await confirmUnsavedChanges()) return false;
     }
     if (pluginController && !await pluginController.confirmDrawerClose(discard)) return false;
     if (appController && !await appController.confirmDrawerClose(discard)) return false;

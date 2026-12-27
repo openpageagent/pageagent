@@ -434,12 +434,17 @@
     var httpFetch = httpNodes.httpFetch;
     var mailClient = deps.mailClient;
 
+    function nodeCallerContext(session) {
+      if (session && session.nodeCallerContext) return session.nodeCallerContext();
+      return deps.localCallerContext || null;
+    }
+
     function execSendEmail(params, execution) {
       throwIfStopped();
       if (!mailClient) throw new Error('邮件发送服务尚未初始化');
       var session = deps.getSession && deps.getSession();
       return mailClient.send(params, { signal: execution && execution.signal,
-        context: Object.assign({ actorId: 'flow:' + (session && session.runId || 'node-debug'), runId: session && session.runId }, deps.localCallerContext || {}, session && session.localCallerContext || {}) });
+        context: Object.assign({ actorId: 'flow:' + (session && session.runId || 'node-debug'), runId: session && session.runId }, nodeCallerContext(session)) });
     }
 
     function execLocalOperation(operation, params, execution) {
@@ -449,9 +454,9 @@
         return deps.authorizeApplication ? deps.authorizeApplication({ kind: 'local', command: operation }) : null;
       }).then(function () {
         throwIfStopped();
-        var session = deps.getSession && deps.getSession();
+        var session = getSession();
         var context = Object.assign({ actorId: session ? 'flow:' + session.runId : 'ui:node-debug', permissionScope: ['local.execute'],
-          runId: session && session.runId || null }, deps.localCallerContext || {}, session && session.localCallerContext || {});
+          runId: session && session.runId || null }, nodeCallerContext(session));
         return deps.executeLocalOperation(operation, params, { signal: execution && execution.signal, target: execution && execution.localTarget,
           context: context, targetSnapshots: session && session.localTargetSnapshots || localTargetSnapshots });
       }).catch(function (error) {
@@ -617,7 +622,7 @@
         nodeId: node.nodeId || '',
         throwIfStopped: throwIfStopped,
         signal: execution && execution.signal || null,
-        localCallerContext: Object.assign({}, deps.localCallerContext || {}, session && session.localCallerContext || {},
+        localCallerContext: Object.assign({}, nodeCallerContext(session),
           session && session.appAuthorization ? { appAuthorization: session.appAuthorization } : {}),
       }).then(function (result) {
         logForExecution(execution, '助手完成: ' + (result.assistantName || result.assistantId)
@@ -1819,7 +1824,7 @@
       throwIfStopped();
       var session = getSession(), auth = session && session.appAuthorization;
       var context = Object.assign({ actorId: session ? 'flow:' + session.runId : 'ui:node-debug',
-        runId: session && session.runId || null }, deps.localCallerContext || {}, session && session.localCallerContext || {},
+        runId: session && session.runId || null }, nodeCallerContext(session),
         { abortSignal: execution && execution.signal || getAbortSignal() });
       if (auth) {
         var permissions = await globalThis.PageAgentApps.authorizeResources(auth);
@@ -1864,7 +1869,7 @@
       if (deps.authorizeApplication) await deps.authorizeApplication({ kind: 'utility', command: toolId });
       throwIfStopped();
       var sandbox = getSandboxEngine();
-      if (!sandbox || !sandbox.utilities) throw new Error('离线工具服务尚未初始化');
+      if (!sandbox || !sandbox.utilities) throw new Error('内置工具尚未初始化');
       return sandbox.utilities.execute(toolId, request, { signal: execution && execution.signal || getAbortSignal() });
     }
 

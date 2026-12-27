@@ -195,11 +195,12 @@
     'resources/adapters/page-resource-adapter.js',
     'resources/adapters/image-artifact-resource-adapter.js',
     'resources/adapters/browser-resource-adapter.js',
-    'resources/adapters/current-resource-adapter.js',
     'agent/capability-policy.js',
     'agent/agent-prompt.js',
     'agent/agent-provider.js',
     'agent/conversation-summary.js',
+    'resources/adapters/current-resource-adapter.js',
+    'agent/offloaded-conversation-details.js',
     'agent/context-builder.js',
     'agent/agent-loop.js',
     'agent/agent-resource-router.js',
@@ -637,8 +638,10 @@
   // Model Client — 请求模型节点与脚本 model.chat 共用
   var modelClient = ModelClient.createModelClient({ chrome: chrome, addLog: loggingStatus.addLog });
 
+  var browserProxy = globalThis.PageAgentBrowserProxy;
   var proxyManager = ProxyManager.createProxyManager({
     chrome: chrome,
+    browserProxy: browserProxy,
     addLog: loggingStatus.addLog,
     incognito: INCOGNITO_CONTEXT,
     saveSettings: function (value) { return globalThis.PageAgentUserAgent.save(value); },
@@ -2929,8 +2932,24 @@
             && ['schedules', 'url-triggers'].includes(input.route.root) && !['GET', 'OPTIONS'].includes(input.request.method)) {
           return { allowed: false, code: 'FORBIDDEN', message: '应用不能创建脱离当前应用授权的自动任务', details: { reason: 'SOURCE_RESTRICTION_REQUIRED' } };
         }
+        var managesAppPermissions = input.route.template === '/apps/{appId}/permissions' && input.request.method === 'PATCH';
+        if (managesAppPermissions && !mcpOperatorContexts.has(input.context)) {
+          return { allowed: false, code: 'FORBIDDEN', message: '仅允许外部 HTTP MCP 操作者直接管理应用权限' };
+        }
         if (input.context && input.context.sourceConnectionId && input.request.method !== 'OPTIONS') {
           var permissions = await mcpConnectionPermissions(input.context.sourceConnectionId);
+          if (managesAppPermissions) {
+            var missing = ['read', 'write', 'execute'].find(function (key) { return !permissions[key]; });
+            var patch = input.request.patch;
+            if (patch && patch.granted) {
+              if (!input.context.permissionScope.includes(patch.resource)) {
+                return { allowed: false, code: 'FORBIDDEN', message: '不能授予当前操作者没有的模块权限' };
+              }
+              if (!missing) missing = missingMcpGrantPermission(permissions, patch.resource);
+            }
+            if (missing) return { allowed: false, code: 'FORBIDDEN', message: '此连接未开放应用授权所需的远程操作',
+              details: { reason: 'CONNECTION_PERMISSION_DENIED', permission: missing } };
+          }
           var required = McpContract.arpPermissionChoices(input.request.method, input.descriptor, input.request.body);
           if (!required.some(function (permission) { return permissions[permission]; })) return { allowed: false, code: 'FORBIDDEN', message: '此连接未开放该类远程操作',
             details: { reason: 'CONNECTION_PERMISSION_DENIED', permission: required.join('|') } };
@@ -2986,6 +3005,7 @@
           globalThis.ConversationProfileSchema.installResourcePermissionCatalog(conversationResourcePermissionCatalog);
           mcpTransportPermissionScope = collectCanonicalTransportPermissions(runtime);
           broadcast({ type: 'PLUGINS_CHANGED' });
+          appBridge.changed({ appId: 'app_developer_tools', change: 'plugins' });
         });
       },
     });
@@ -3016,6 +3036,7 @@
     return runtime;
   }
 
+  var mcpOperatorContexts = new WeakSet();
   var canonicalResourceRuntime = createCanonicalResourceRuntime();
   var conversationResourcePermissionCatalog = globalThis.AgentCore.resourcePermissionCatalog(canonicalResourceRuntime);
   globalThis.ConversationProfileSchema.installResourcePermissionCatalog(conversationResourcePermissionCatalog);
@@ -3846,6 +3867,17 @@
     return McpContract.arpPermissions(connection.arpPermissions);
   }
 
+  function missingMcpGrantPermission(permissions, resource) {
+    for (var route of canonicalResourceRuntime.registry.listRoutes()) {
+      for (var method of Object.keys(route.methods)) {
+        var contract = route.methods[method];
+        if (!contract.permissions.includes(resource)) continue;
+        var choices = McpContract.arpPermissionChoices(method, contract);
+        if (!choices.some(function (name) { return permissions[name]; })) return choices.join('|');
+      }
+    }
+  }
+
   function mcpAllowedRouteMethods(permissions) {
     var methods = Object.create(null);
     canonicalResourceRuntime.registry.listRoutes().forEach(function (route) {
@@ -3886,7 +3918,7 @@
     var pageScoped = uri === '/page' || uri.indexOf('/page/') === 0;
     var namespace = [dispatchInfo.connectionId, dispatchInfo.principal.transport, dispatchInfo.principal.id];
     var permissions = await mcpConnectionPermissions(dispatchInfo.connectionId);
-    return {
+    var context = {
       actorId: 'mcp:' + dispatchInfo.connectionId + ':' + dispatchInfo.principal.transport + ':' + dispatchInfo.principal.id,
       sessionId: await AgentResourceProtocol.sha256(JSON.stringify(namespace.concat(correlation.sessionId))),
       conversationId: await AgentResourceProtocol.sha256(JSON.stringify(namespace.concat(correlation.conversationId))),
@@ -3908,6 +3940,8 @@
       incognito: INCOGNITO_CONTEXT,
       transport: 'mcp-websocket',
     };
+    if (dispatchInfo.principal.transport === 'http' && dispatchInfo.principal.id === 'http:operator') mcpOperatorContexts.add(context);
+    return context;
   }
 
   var messageRouter = MessageRouter.createMessageRouter({
@@ -4761,6 +4795,9 @@
       closeSidepanelForWindow(tab && tab.windowId);
     } else if (command === 'open-options') {
       openHomePage();
+    } else if (command === 'open-conversation') {
+      if (!tab || !Number.isInteger(tab.id) || tab.id < 0) return;
+      chrome.tabs.sendMessage(tab.id, { type: 'OPEN_PAGE_CONVERSATION' }, { frameId: 0 }).catch(function () {});
     }
   });
   if (chrome.contextMenus && chrome.contextMenus.onClicked) {
@@ -4929,9 +4966,9 @@
     if (!change) return;
     var previous = globalThis.PageAgentSystemSettings.normalize(change.oldValue);
     var next = globalThis.PageAgentSystemSettings.normalize(change.newValue);
-    if (previous.userAgent === next.userAgent && globalThis.PageAgentSystemSettings.PROXY_FIELDS.every(function (key) {
+    if (previous.userAgent === next.userAgent && (browserProxy || globalThis.PageAgentSystemSettings.PROXY_FIELDS.every(function (key) {
       return previous[key] === next[key];
-    })) return;
+    }))) return;
     clearTimeout(mcpNetworkReconnectTimer);
     // Debounce edits and allow the settings response to leave the old MCP socket.
     mcpNetworkReconnectTimer = setTimeout(function () {

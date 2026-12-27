@@ -34,6 +34,12 @@ Runtime Context 是随对话保存的 data-only 数据，以快照或字段更�
 
 当前上下文包含 MCP 内容引用时，Runtime Guidance 按需提供引用说明，沿用 request guidance 的追加机制。
 
+### 话题治理与按需披露
+
+在轨迹中查看 Runtime Guidance：有可选记录和相应权限时，助手可主动[卸载明细或同时生成摘要](./Page-Agent-09-ARP工具调用.md#话题治理)。系统摘要提交成功且允许 GET 时，提示中会给出查回详情的方法。
+
+大结果可直接按工具回执的 `detail.uri` 读取，无需等待摘要或重跑工具。系统摘要 `conversationSummary` 和助手摘要 `topicSummaries` 属于 Runtime Context，不是用户指令。
+
 ## 从对话生成 Flow
 
 生成 Flow 时保留原任务的最小闭环：

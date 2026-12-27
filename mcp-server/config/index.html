@@ -10,6 +10,8 @@
   <script src="/config/platforms.js" defer></script>
   <script src="/config/devtools-catalog.js" defer></script>
   <script src="/config/devtools.js" defer></script>
+  <script src="/config/http-clients.js" defer></script>
+  <script src="/config/directories.js" defer></script>
   <script src="/config/config.js" defer></script>
 </head>
 <body>
@@ -133,6 +135,15 @@ POST /devtools/postgres/query
           </div>
         </details>
         <div class="help-doc">
+          <h3>v1.4.0</h3>
+          <ul>
+            <li><b>HTTP MCP 客户端</b>：支持接入远端工具并按扩展授权。</li>
+            <li><b>目录管理</b>：支持按客户端配置目录权限。</li>
+            <li><b>应用授权</b>：支持通过 HTTP MCP 管理自建应用权限。</li>
+            <li><b>ACP 桥接</b>：支持与已配对的扩展连续对话。</li>
+            <li><b>桌面操作</b>：内置 Windows 和 macOS 桌面依赖。</li>
+          </ul>
+
           <h3>v1.3.0</h3>
           <ul>
             <li><b>配置中心</b>：新增账号、客户端、运行状态和审计日志管理。</li>
@@ -145,33 +156,99 @@ POST /devtools/postgres/query
       </section>
       <section id="connection-panel" class="section" hidden aria-labelledby="connection-heading">
         <header class="section-header"><h2 id="connection-heading">连接配置</h2></header>
-        <p class="section-desc">配置 HTTP MCP 客户端接入、浏览器扩展配对与访问授权。</p>
+        <p class="section-desc">配置 MCP、ACP 客户端接入、浏览器扩展配对与访问授权。</p>
         <details class="reference-panel drawer-guide">
           <summary>配置与使用说明</summary>
           <div class="drawer-guide-content">
             <details class="reference-panel drawer-guide"><summary>连接与权限说明</summary><div class="drawer-guide-content help-doc">
               <p><b>HTTP MCP 接入：</b>展开「客户端配置」，复制示例并将占位符替换为当前 HTTP 令牌，添加到支持 Streamable HTTP 的 MCP 客户端；远程访问时将地址改为客户端可访问的服务地址。</p>
-              <p><b>服务端能力：</b>HTTP 令牌代表服务端操作者，可管理账号，访问服务端文件、命令和系统支持的桌面能力。无需扩展在线。</p>
+              <p><b>服务端能力：</b>HTTP 令牌代表服务端操作者，可管理账号和使用系统支持的桌面能力。文件与命令按目录授权，权限可在「目录管理」查看；使用同一令牌的调用方共享该身份。无需扩展在线。</p>
               <p><b>浏览器操作：</b>扩展通过 WebSocket 配对并开启连接。外部客户端先 GET /clients，选择目标后通过 POST /clients/{clientId}/arp 调用。URL 可追加 ?mcpClientId=目标ID 固定目标；/local 始终指向服务端。</p>
-              <p><b>扩展授权：</b>扩展使用服务端文件和命令前，在扩展「权限」中授权目录；桌面操作单独开启。多个扩展可共享一个账号，普通与隐身环境分别授权。</p>
+              <p><b>HTTP MCP 客户端：</b>在本页添加远端 Streamable HTTP 地址，Koishi 插件直接连接。通过 GET /clients/{clientId}/tools 按需查看工具，再 POST /clients/{clientId}/tools/{toolName}/calls 调用；本服务的 tools/list 固定为六个 ARP 方法。连接失败每分钟重连，工具调用中断时不自动重放。外部 MCP 客户端无需浏览器在线；扩展使用这些工具需在连接配置中获授权。</p>
+              <p><b>内置客户端：</b>启动参数 <code>--http-mcp-servers-file</code> 优先于 <code>PAGE_AGENT_HTTP_MCP_SERVERS_FILE</code>；未指定时使用随服务包附带的默认清单。文件格式为 <code>{"version":1,"servers":[{"id":"example","name":"示例","url":"https://example.com/mcp"}]}</code>，可增加 bearerToken、headers、timeoutMs、enabled 和 authorizedClientIds。连接配置只读，修改文件后重启生效；扩展使用授权可在本页修改并单独保存，优先于清单中的初始授权。ID 不可重复。</p>
+              <p><b>目录授权：</b>工作目录固定授予 HTTP 操作者全部权限。新增目录默认授予 HTTP 全权限，扩展默认关闭。可在本页按客户端设置读取、写入和执行权限，普通与隐身客户端分别授权。仅本页新增的目录可修改路径、别名和删除。扩展只读显示目录权限，桌面开关在扩展中管理。文件绝对路径和符号链接不得越出所选目录，容器内路径需已挂载。</p>
+              <p><b>内置目录：</b><code>--directories-file</code> 或 <code>PAGE_AGENT_DIRECTORIES_FILE</code> 指定目录清单，未指定时使用随服务端打包的清单。路径、别名和预设权限保持只读，修改文件后重启生效；可在本页为其他扩展客户端配置授权，重启后保留。未填写 <code>grants</code> 时预设 HTTP 全权限，空数组表示无预设授权。</p>
               <p><b>配对与重连：</b>填写扩展可访问的 WebSocket 地址，点击「一键配对」生成配对码，再到扩展「MCP 服务器连接 → 一键配对」粘贴并配对。配对码有效期 5 分钟，只能使用一次。扩展连接开关控制重连；网络故障最多重试 20 次，凭据失效时需重新配对。连接或请求中断后不自动重放操作。</p>
               <p><b>状态与凭据：</b>继续使用同一 --state-dir 保留身份和账号；--password 重置配对密码并撤销旧配对。HTTP 令牌可在本页重置；环境变量指定的令牌需修改部署配置。页面登录状态在当前标签页内保留，刷新后自动恢复；退出或凭据失效时清除。</p>
-              <p><b>启动设置：</b>Node ≥22.16.0，WebSocket 默认 9999、HTTP 默认 9998；--ws-port / --http-port 修改端口，--server-name 设置名称。文件与命令工作目录为启动目录，默认状态目录为 ./data。Bash 按服务端进程权限执行。</p>
+              <p><b>启动设置：</b>Node ≥22.16.0，WebSocket 默认 9999、HTTP 默认 9998；--ws-port / --http-port 修改端口，--server-name 设置名称。默认状态目录为 ./data。Bash 从所选授权目录启动，命令按服务端进程权限执行，并非目录沙箱。</p>
             </div></details>
             <details class="reference-panel drawer-guide"><summary>工具列表 <span id="tool-count" class="count"></span></summary><div class="drawer-guide-content"><p class="form-help">来自当前服务端的 tools/list。展开工具查看参数。</p><div id="tools"></div></div></details>
             <details class="reference-panel drawer-guide"><summary>能力与调用示例</summary><div class="drawer-guide-content"><div id="capabilities"></div><pre>OPTIONS / → 发现资源
 GET /local → 文件、命令与桌面能力
 GET /bots → 账号及消息能力
 GET /devtools → 数据库及其他研发工具连接与操作
-GET /clients → 在线扩展
+GET /clients → WebSocket 扩展与 HTTP MCP 客户端
 POST /clients/{clientId}/arp
 {"method":"GET","request":{"uri":"/page/current"}}</pre><p class="form-help">以上为 MCP 工具参数中的资源路径。先 OPTIONS 具体路径查看参数，再调用相应方法。</p></div></details>
             <details class="reference-panel drawer-guide"><summary>发给外部 Agent 的使用提示词</summary><div class="drawer-guide-content"><pre id="usage-prompt"></pre><button id="copy-prompt" class="btn-secondary">复制</button></div></details>
           </div>
         </details>
+        <div class="drawer-section">
+          <div class="section-header"><h4>HTTP MCP 客户端</h4><div class="actions"><button id="refresh-http-clients" class="btn-secondary" type="button">刷新</button><button id="add-http-client" class="btn-primary" type="button">添加客户端</button></div></div>
+          <div id="http-clients" class="item-list item-list-compact"></div>
+          <section id="http-client-editor" class="editor" hidden aria-labelledby="http-client-editor-title">
+            <h3 id="http-client-editor-title">添加 HTTP MCP 客户端</h3>
+            <form id="http-client-form">
+              <fieldset id="http-client-fields" class="drawer-fields">
+                <fieldset id="http-client-connection-fields" class="drawer-fields">
+                  <div class="form-grid">
+                    <div class="form-row"><label for="http-client-name">名称</label><input id="http-client-name" type="text" required maxlength="100" autocomplete="off"></div>
+                    <div class="form-row"><label for="http-client-timeout">操作超时（毫秒）</label><input id="http-client-timeout" type="number" required min="1000" max="120000" value="30000"></div>
+                    <div class="form-row form-row-wide"><label for="http-client-url">Streamable HTTP 地址</label><input id="http-client-url" type="url" required maxlength="4000" placeholder="https://example.com/mcp" autocomplete="off"></div>
+                    <div class="form-row form-row-wide"><label for="http-client-token">Bearer 令牌</label><input id="http-client-token" type="password" maxlength="16000" autocomplete="new-password"></div>
+                    <div class="form-row form-row-wide"><label for="http-client-headers">自定义 Header（JSON）</label><textarea id="http-client-headers" rows="3" maxlength="480000" spellcheck="false" placeholder='{"X-API-Key":"..."}'></textarea></div>
+                  </div>
+                  <p id="http-client-secret-state" class="form-help" hidden></p>
+                  <div class="actions">
+                    <label class="switch-label"><input id="http-client-enabled" type="checkbox" role="switch" checked><span class="switch-slider" aria-hidden="true"></span><span class="switch-text">启用客户端</span></label>
+                    <label id="http-client-clear-row" class="switch-label" hidden><input id="http-client-clear" type="checkbox" role="switch"><span class="switch-slider" aria-hidden="true"></span><span class="switch-text">清除已保存认证</span></label>
+                  </div>
+                </fieldset>
+                <details class="reference-panel drawer-guide"><summary>扩展使用授权</summary><div id="http-client-authorizations" class="drawer-guide-content"></div></details>
+              </fieldset>
+              <div class="editor-actions actions"><button id="save-http-client" class="btn-primary" type="submit">保存</button><button id="cancel-http-client" class="btn-secondary" type="button">取消</button></div>
+            </form>
+          </section>
+        </div>
+        <div class="drawer-section" id="directory-management">
+          <div class="section-header"><h4>目录管理</h4><div class="actions"><button id="refresh-directories" class="btn-secondary" type="button">刷新</button><button id="add-directory" class="btn-primary" type="button">新增目录</button></div></div>
+          <div id="directories" class="item-list item-list-compact"></div>
+          <section id="directory-editor" class="editor" hidden aria-labelledby="directory-editor-title">
+            <h3 id="directory-editor-title">新增目录</h3>
+            <form id="directory-form">
+              <fieldset id="directory-fields" class="drawer-fields">
+                <fieldset id="directory-location-fields" class="drawer-fields">
+                  <div class="form-grid">
+                    <div class="form-row"><label for="directory-alias">目录别名</label><input id="directory-alias" type="text" required maxlength="200"></div>
+                    <div class="form-row"><label for="directory-path">服务端绝对路径</label><input id="directory-path" type="text" required maxlength="4096"></div>
+                  </div>
+                  <p id="directory-resolved-path" class="form-help" hidden></p>
+                </fieldset>
+                <div class="directory-grants-scroll"><table class="directory-grants-table"><thead><tr><th scope="col">客户端</th><th scope="col">读取文件</th><th scope="col">写入文件</th><th scope="col">执行命令</th></tr></thead><tbody id="directory-grants"></tbody></table></div>
+              </fieldset>
+              <div class="editor-actions actions"><button id="save-directory" class="btn-primary" type="submit">保存</button><button id="cancel-directory" class="btn-secondary" type="button">取消</button></div>
+            </form>
+          </section>
+        </div>
         <div class="drawer-section"><h4>HTTP MCP</h4><div class="copy-row"><code id="endpoint"></code><button id="copy-endpoint" class="btn-secondary">复制</button></div>
           <details class="reference-panel drawer-guide"><summary>客户端配置</summary><div class="drawer-guide-content"><p>使用 Streamable HTTP；将示例中的占位符换成 HTTP 令牌。</p><pre id="client-config"></pre><button id="copy-config" class="btn-secondary">复制</button></div></details>
           <div class="actions"><button id="reset-token" class="btn-secondary">重置令牌</button><span id="token-source" class="form-help"></span></div>
+        </div>
+        <div class="drawer-section"><h4>ACP</h4>
+          <details class="reference-panel drawer-guide"><summary>客户端配置</summary><div class="drawer-guide-content help-doc">
+            <p>由 ACP 客户端使用 Node.js ≥22.16.0 启动服务端发布包中的 <code>mcp-server/page-agent-acp-bridge.cjs</code>。</p>
+            <dl class="details-grid">
+              <dt>名称</dt><dd>Page Agent</dd>
+              <dt>协议</dt><dd>ACP v1（stdio）</dd>
+              <dt>可执行程序</dt><dd><code>node</code> 或 Node.js 的绝对路径</dd>
+              <dt>参数</dt><dd><code>/绝对路径/page-agent-acp-bridge.cjs</code></dd>
+              <dt>模型 ID</dt><dd><code>page-agent</code>，客户端要求时填写</dd>
+            </dl>
+            <p>桥接进程的环境变量：填写桥接可访问的服务地址、「运行状态 → 客户端」中的扩展 ID 和 HTTP 令牌原值（不带 <code>Bearer </code> 前缀）。</p>
+            <pre id="acp-env"></pre><button id="copy-acp-env" class="btn-secondary">复制环境变量</button>
+            <p>扩展需在线并开启读取、写入和执行权限；取消还需删除权限。助手和模型沿用 Page Agent 当前配置。</p>
+            <p>客户端展示回复、进度文字和工具状态，文本按完成段落返回。网页操作在目标浏览器中进行，当前不传输网页画面或截图。</p>
+          </div></details>
         </div>
         <div class="drawer-section"><h4>扩展配对</h4>
           <div class="form-row"><label for="ws-url">WebSocket 地址</label><input id="ws-url" type="url" placeholder="ws://127.0.0.1:9999"></div>
@@ -191,7 +268,7 @@ POST /clients/{clientId}/arp
         </div></details>
         <p id="sample-time" class="form-help"></p><div id="runtime-summary" class="metrics"></div>
         <h3>队列与请求</h3><div id="queues" class="metrics"></div>
-        <h3>扩展客户端</h3><div id="clients" class="item-list item-list-compact"></div>
+        <h3>客户端</h3><div id="clients" class="item-list item-list-compact"></div>
         <h3>HTTP MCP 会话</h3><div id="sessions" class="item-list item-list-compact"></div>
         <div class="mcp-log-panel" role="region" aria-labelledby="connection-log-title">
           <div class="mcp-log-header"><div class="mcp-log-heading"><h4 id="connection-log-title">连接日志</h4></div></div>

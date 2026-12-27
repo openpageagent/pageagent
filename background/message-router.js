@@ -184,6 +184,7 @@
       'config.read', 'skills.read',
       'assistants.read', 'agent-settings.read',
       'connections.read', 'mcp-servers.read', 'mcp-calls.read',
+      'local.execute',
     ]);
     var ARP_PAGE_PERMISSIONS = Object.freeze([
       'page.read', 'page.interact',
@@ -390,6 +391,7 @@
       var runtimeId = String(chromeApi && chromeApi.runtime && chromeApi.runtime.id || 'extension');
       return Object.assign({}, clientContext || {}, {
         actorId: 'ui:' + runtimeId + ':' + surface,
+        nativeFlowLauncher: surface === 'options' || surface === 'sidepanel',
         trustedConnectionUi: surface === 'options',
         conversationId: 'ui:' + surface + ':' + arpDocumentBinding(sender, surface, boundTab),
         entryContext: surface === 'options' ? 'global' : 'page',

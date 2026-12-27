@@ -2,6 +2,7 @@
 
 // HTTP MCP transport, standalone configuration page, and liveness endpoint.
 const http = require('http');
+const { pipeline } = require('node:stream/promises');
 const { randomUUID } = require('crypto');
 const arp = require('../resources/protocol/index.js');
 const { equalHash } = require('./auth-store');
@@ -18,7 +19,7 @@ class HttpError extends Error {
 
 function createHttpApi(options) {
   options = options || {};
-  const getExtensionClients = options.getExtensionClients;
+  const getClients = options.getClients;
   const handleMcpHttp = options.handleMcpHttp;
   if (typeof handleMcpHttp !== 'function') throw new TypeError('HTTP API requires handleMcpHttp()');
   const mcpBearerTokenHash = options.mcpBearerTokenHash || '';
@@ -135,13 +136,14 @@ function createHttpApi(options) {
       : {};
   }
 
-  function sendJson(req, res, statusCode, value) {
+  function sendJson(req, res, statusCode, value, stream) {
     if (res.destroyed || res.writableEnded) return false;
     res.writeHead(statusCode, Object.assign({
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'Access-Control-Expose-Headers': 'Mcp-Session-Id, MCP-Protocol-Version',
     }, corsHeaders(req)));
+    if (stream) return pipeline(stream.chunks, res, { signal: stream.signal });
     res.end(JSON.stringify(value));
     return true;
   }
@@ -227,7 +229,7 @@ function createHttpApi(options) {
         sendJson(req, res, 200, {
           ok: true,
           protocol: 'arp/1',
-          clients: typeof getExtensionClients === 'function' ? getExtensionClients() : [],
+          clients: typeof getClients === 'function' ? getClients() : [],
         });
         return;
       }

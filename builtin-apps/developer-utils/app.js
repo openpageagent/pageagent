@@ -2,6 +2,8 @@ import { createEntries, visibleFields, sampleFor, layoutFor } from './tools.js';
 import { iconFor } from './icons.js';
 import { renderToolPreview, renderFieldsPreview, createRadixFields, createRegexEditor } from './views.js';
 import { receiveToolInput } from './tool-input.js';
+import { createBase64Input } from './base64-input.js';
+import { fileBlob, showDecodedFile } from './tool-result.js';
 import { notify } from './feedback.js';
 import '/utilities/catalog.js';
 
@@ -23,6 +25,8 @@ const labels = {
 };
 const resultLabels = { iso: 'ISO 8601', timestamp: '时间戳', zone: '时区', formatted: '当地时间', characters: 'Unicode 字符', utf16Units: 'UTF-16 单元', utf8Bytes: 'UTF-8 字节', lines: '行数', words: '词数', header: 'Header', payload: 'Payload', signature: '签名片段', signatureVerified: '已验证签名', valid: '有效', version: '版本', random: '随机部分' };
 const textValue = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+const reverseTools = { yaml2json: 'json2yaml', json2yaml: 'yaml2json', csv2json: 'json2csv', json2csv: 'csv2json', json2php: 'php2json', php2json: 'json2php', phpserializer: 'phpunserializer', phpunserializer: 'phpserializer', hex2ascii: 'ascii2hex', ascii2hex: 'hex2ascii' };
+const reverseModes = { encode: 'decode', decode: 'encode', escape: 'unescape', unescape: 'escape' };
 
 export async function mountDeveloperUtils() {
   const $ = id => document.getElementById(id);
@@ -31,8 +35,13 @@ export async function mountDeveloperUtils() {
   const entries = createEntries(globalThis.OfflineToolCatalog.tools);
   let selected = null, fields = new Map(), values = {}, result = null;
   let busy = false, loading = false, revision = 0, previewUrl = null, markdownView = null, editorReady = false, closed = false;
-  let editorError = '';
-  let automaticTimer = null, pending = false, generatedText = '', qrReadInput = '', hashFile = null;
+  let editorError = '', syncing = false, disconnected = false;
+  let automaticTimer = null, pending = false, generatedText = '', qrDraft = '', byteFile = null;
+  const base64Input = createBase64Input($('input'), () => selected?.tool === 'base64' && !closed, (status, error) => {
+    invalidate(status);
+    if (error) message(status, true);
+  });
+  const queries = { jsonpath: '', jmespath: '' };
   const actionBar = $('operation').parentElement;
   $('subtitle')?.remove();
   document.querySelector('.tool-description')?.remove();
@@ -104,7 +113,7 @@ export async function mountDeveloperUtils() {
       if (blob.size > 32768) throw new Error('图片最多 32 KiB');
       const value = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(blob); });
       if (current === revision) {
-        if (qr) { $('operation').value = 'parse'; renderFields(); updateLayout(); updateLanguage(); renderActions(); }
+        if (qr && $('operation').value !== 'parse') changeOperation('parse');
         setInput(value); imageFormat.value = 'dataUrl'; invalidate();
       }
     } catch (error) { if (current === revision) message('无法粘贴图片：' + error.message, true); }
@@ -114,7 +123,7 @@ export async function mountDeveloperUtils() {
   qrTemplates.append(new Option('选择模板…', ''), new Option('URL', 'url'), new Option('vCard', 'vcard'), new Option('Wi-Fi', 'wifi')); $('input-panel').querySelector('.panel-bar').append(qrTemplates);
   qrTemplates.addEventListener('change', () => {
     if (!qrTemplates.value) return;
-    $('operation').value = 'generate'; qrReadInput = '';
+    if ($('operation').value !== 'generate') changeOperation('generate');
     setInput({ url: 'https://example.com', vcard: 'BEGIN:VCARD\nVERSION:3.0\nN:Smith;Alex;;;\nFN:Alex Smith\nEMAIL:alex@example.com\nTEL:+1-555-0100\nEND:VCARD', wifi: 'WIFI:T:WPA;S:Example Network;P:example-password;;' }[qrTemplates.value]);
     renderFields(); updateLayout(); updateLanguage(); renderActions(); invalidate();
   });
@@ -207,21 +216,42 @@ export async function mountDeveloperUtils() {
   });
   document.querySelector('.action-hint').textContent = '输入后自动更新';
   const automatic = () => selected && !['uuid', 'loremIpsum'].includes(selected.tool);
-  const getInput = () => selected?.id === 'hashing' && hashFile ? hashFile.content : selected?.tool === 'qrCode' && $('operation').value === 'parse' ? qrReadInput : selected?.id === 'regextester' ? regexInput.value : selected?.id === 'stringinspect' ? inspectInput.value : ['compact', 'color'].includes($('editors').dataset.layout) ? compactInput.value : $('input').value || '';
+  const getInput = () => byteFile ? byteFile.content : selected?.id === 'regextester' ? regexInput.value : selected?.id === 'stringinspect' ? inspectInput.value : ['compact', 'color'].includes($('editors').dataset.layout) ? compactInput.value : $('input').value || '';
   function setInput(value, fromRadix = false) {
-    if (selected?.id === 'hashing') { hashFile = null; values.inputEncoding = 'utf8'; }
-    if (selected?.id === 'numberbase' && !fromRadix) { values.from = 10; radixFields.clear(); }
-    if (selected?.id === 'uuidtool' && !['v3', 'v5'].includes($('operation').value)) { idInput.value = value; idInput.dispatchEvent(new Event('input')); }
-    if (selected?.tool === 'qrCode' && $('operation').value === 'parse') qrReadInput = value;
-    compactInput.value = value; inspectInput.value = value; regexInput.value = value; if (editorReady) $('input').value = value;
+    if (selected?.tool === 'base64') base64Input.clear();
+    if (byteFile) { byteFile = null; values.inputEncoding = 'utf8'; }
+    if (selected?.id === 'numberbase' && !fromRadix) { values.from = 10; radixFields.clear(); radixFields.update({ 10: value }); }
+    if (selected?.id === 'uuidtool' && !['v3', 'v5'].includes($('operation').value)) { idInput.value = value; idInput.dispatchEvent(new Event('input')); return; }
+    if (selected?.id === 'stringinspect') {
+      inspectInput.value = value; inspectInput.setSelectionRange(0, 0); values.selectionStart = values.selectionEnd = 0;
+    } else if (selected?.id === 'regextester') regexInput.value = value;
+    else if (['compact', 'color'].includes(layoutFor(selected))) compactInput.value = value;
+    else if (editorReady) $('input').value = value;
+  }
+  function changeOperation(next) {
+    fieldValues();
+    if (selected.tool === 'base64' && next === 'encode' && $('operation').value === 'decode') base64Input.clear();
+    if (selected.id === 'jsonformatter') {
+      const expression = fields.get('expression')?.control;
+      if (expression) queries[expression.dataset.query] = expression.value;
+      values.expression = next === 'jmespath' ? queries.jmespath : queries.jsonpath;
+    }
+    if (selected.tool === 'qrCode' && next !== $('operation').value) {
+      const previous = getInput(); setInput(qrDraft); qrDraft = previous;
+    }
+    if (byteFile && next !== $('operation').value) setInput('');
+    $('operation').value = next; renderFields(); updateLayout(); updateLanguage(); renderActions(); invalidate();
   }
   function schedule() {
     clearTimeout(automaticTimer); pending = false;
-    if (!automatic() || !editorReady || closed || !selected.local && !permitted() || !getInput() && !['randomRecipe', 'hash', 'stringInspect', 'diffs'].includes(selected.tool)) return;
+    if (base64Input.length && $('operation').value !== 'decode') { message('编码最多 65,536 字符，已保留输入，请选择解码'); return; }
+    if (!automatic() || !editorReady || closed || !selected.local && !permitted() || !base64Input.length && !getInput() && !['randomRecipe', 'hash', 'stringInspect', 'diffs'].includes(selected.tool)) return;
     automaticTimer = setTimeout(() => { if (busy) pending = true; else run(); }, 260);
   }
   const availability = document.createElement('span');
   $('grant').replaceChildren(availability, $('permissions'), $('retry'));
+  const htmlPermission = $('permissions').cloneNode(true); htmlPermission.removeAttribute('id');
+  htmlPermission.className = 'panel-format'; htmlFormat.after(htmlPermission);
 
   function message(text, error = false) {
     $('status').textContent = text;
@@ -229,29 +259,43 @@ export async function mountDeveloperUtils() {
   }
   function permitted() {
     const permissions = PageAgent.state?.permissions;
-    return permissions?.enabled && permissions.resources.includes('utilities.execute');
+    return !syncing && !disconnected && permissions?.enabled && permissions.resources.includes('utilities.execute');
   }
   function controls() {
     const unavailable = !selected || !editorReady || closed;
     const readingQr = selected?.tool === 'qrCode' && $('operation').value === 'parse';
-    $('grant').hidden = !!permitted() && !editorError;
-    availability.textContent = editorError || '工具执行权限已关闭，请在应用权限中开启 SDK 和 utilities.execute。';
-    $('permissions').hidden = !!permitted();
-    $('permissions').href = PageAgent.state?.links?.permissions || '/options/options.html?section=apps';
-    $('run').disabled = unavailable || busy || !selected.local && !permitted();
+    const permissions = PageAgent.state?.permissions;
+    const denied = !syncing && !disconnected && permissions && !permitted();
+    $('grant').hidden = closed || !editorError && (!!selected?.local || !denied && !disconnected);
+    const missing = [!permissions?.enabled && '「SDK」', !permissions?.resources.includes('utilities.execute') && '「执行内置工具」'].filter(Boolean);
+    availability.textContent = editorError || (disconnected ? '应用连接已断开' : '请开启' + missing.join('、') + '并保存权限');
+    $('permissions').hidden = !denied || !!editorError;
+    $('permissions').href = (PageAgent.state?.links.permissions || '') + '&focusPermission=utilities.execute';
+    htmlPermission.hidden = unavailable || selected?.local !== 'html' || !denied;
+    htmlPermission.href = $('permissions').href;
+    htmlPermission.textContent = '整理 HTML 需开启' + missing.join('、');
+    $('retry').hidden = !editorError && !disconnected;
+    $('editors').setAttribute('aria-busy', String(busy));
+    $('run').disabled = unavailable || busy || !selected.local && !permitted() || base64Input.reading || !!base64Input.length && $('operation').value !== 'decode';
     for (const id of ['paste', 'open-file', 'clear', 'operation', 'swap-inputs']) $(id).disabled = unavailable;
     $('sample').disabled = unavailable || sampleFor(selected, $('operation').value) === null;
-    $('copy-node').disabled = unavailable || busy || !selected.contract;
+    $('sample').hidden = selected?.id === 'unixtime' || !!selected && sampleFor(selected, $('operation').value) === null;
+    $('copy-node').disabled = unavailable || busy || !selected.contract || !!base64Input.length || base64Input.reading;
+    $('copy-node').title = base64Input.length ? '流程节点仅支持 65,536 字符以内的输入' : '';
+    $('clear').hidden = !!base64Input.length;
     for (const id of ['copy', 'download', 'use-output']) $(id).disabled = unavailable || result === null || busy;
-    $('use-output').hidden = $('editors').dataset.layout === 'generator' || ['unixtime', 'colortools'].includes(selected?.id) || ['qrCode', 'base64Image'].includes(selected?.tool);
+    const binary = !!result?.binary;
+    $('copy').hidden = binary;
+    $('use-output').hidden = binary || selected?.tool === 'qrCode' && !readingQr || ['generator', 'compact', 'color', 'ids', 'diff', 'radix'].includes($('editors').dataset.layout) || ['base64Image', 'hash', 'jwt', 'certificate', 'stringInspect', 'httpSnippet', 'svgToCss', 'htmlToJsx', 'markdown'].includes(selected?.tool) || !!selected?.local || selected?.id === 'quicktype';
+    $('use-output').textContent = readingQr ? '生成二维码' : reverseTools[selected?.id] || selected?.operations.includes(reverseModes[$('operation').value]) ? '反向转换' : '用作输入';
     $('download').hidden = selected?.id === 'unixtime';
     $('input').toggleAttribute('disabled', unavailable);
-    $('input').toggleAttribute('readonly', selected?.id === 'hashing' && hashFile !== null);
+    $('input').toggleAttribute('readonly', !!byteFile);
     $('other').toggleAttribute('disabled', unavailable);
     compactInput.disabled = unavailable; nowButton.disabled = timeSettingsButton.disabled = unavailable;
     copyCompact.disabled = idInput.disabled = unavailable;
     inspectInput.disabled = regexInput.disabled = unavailable;
-    for (const button of operationButtons.children) button.disabled = unavailable || !selected.local && !permitted();
+    for (const button of operationButtons.children) button.disabled = unavailable || button.localName === 'button' && !button.hasAttribute('aria-pressed') && (busy || !permitted());
     for (const [key, { control, imageActions }] of fields) {
       const inapplicable = readingQr || selected?.id === 'jsonformatter' && (
         key === 'indent' && !['format', 'sort'].includes($('operation').value) ||
@@ -263,9 +307,10 @@ export async function mountDeveloperUtils() {
       }
     }
     for (const id of ['text-tab', 'preview-tab']) $(id).disabled = unavailable || selected?.tool === 'qrCode' && result === null;
-    imageFormat.disabled = unavailable || busy || result === null; copyImageText.disabled = pasteImage.disabled = unavailable;
+    imageFormat.disabled = unavailable || busy || !permitted() || result === null; copyImageText.disabled = unavailable || !getInput(); pasteImage.disabled = unavailable;
     clearOutput.disabled = unavailable;
     qrTemplates.disabled = unavailable || readingQr;
+    htmlFormat.hidden = selected?.local !== 'html' || !htmlPermission.hidden;
     htmlFormat.disabled = unavailable || !permitted(); reloadPreview.disabled = unavailable || busy;
     openPreview.disabled = unavailable || busy || result === null;
     codeFiles.disabled = unavailable || busy || result === null;
@@ -288,21 +333,20 @@ export async function mountDeveloperUtils() {
       showPreview(true);
     }
   }
-  function invalidate(status = '', preserveDiff = true) {
+  function invalidate(status = '') {
     revision++;
-    const keepDiff = preserveDiff && selected?.tool === 'diffs' && !closed && permitted() && (getInput() || $('other').value) && $('preview').querySelector('.inline-diff');
     result = null;
     codeFiles.hidden = true;
-    if (!keepDiff) clearPreview();
+    clearPreview();
     colorFields.replaceChildren();
-    regexInput.clear();
-    if (editorReady && !keepDiff) $('output').value = '';
-    $('output-count').textContent = keepDiff ? '等待比较…' : '等待输入';
-    $('input-count').textContent = selected?.id === 'hashing' && hashFile ? hashFile.size.toLocaleString() + ' 字节' : getInput().length.toLocaleString() + ' 字符';
+    if (selected?.id === 'regextester') regexInput.clear();
+    if (editorReady) $('output').value = '';
+    $('output-count').textContent = !automatic() ? '等待生成' : base64Input.length ? '等待解码' : '等待输入';
+    $('input-count').textContent = byteFile ? byteFile.size.toLocaleString() + ' 字节' : (base64Input.length || getInput().length).toLocaleString() + ' 字符';
     comparisonCount.textContent = ($('other').value || '').length.toLocaleString() + ' 字符';
     $('result-kind').textContent = '本地处理';
     controls();
-    if (status) message(status);
+    message(status);
     schedule();
   }
   async function request(method, uri, body) {
@@ -315,23 +359,29 @@ export async function mountDeveloperUtils() {
   }
   function renderNavigation() {
     const query = $('search').value.trim().toLowerCase(), category = $('category').value;
-    const matched = entries.filter(entry => (!category || entry.group === category) && (entry.title + ' ' + entry.english + ' ' + entry.group + ' ' + entry.tool + ' ' + entry.description).toLowerCase().includes(query));
+    const matched = entries.filter(entry => (!category || entry.group === category) && [entry.title, entry.english, entry.group, entry.tool, entry.id, entry.description].join(' ').toLowerCase().includes(query));
+    const focused = $('tools').contains(document.activeElement);
     const scroll = $('tools').scrollTop, fragment = document.createDocumentFragment();
     for (const entry of matched) {
-      const button = document.createElement('button'); button.type = 'button'; button.className = 'tool-link'; button.title = entry.title;
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'tool-link';
       if (selected?.id === entry.id) button.setAttribute('aria-current', 'page');
       const icon = document.createElement('span'); icon.className = 'nav-icon'; icon.append(iconFor(entry)); icon.setAttribute('aria-hidden', 'true');
       const label = document.createElement('span'); label.className = 'nav-label'; label.textContent = entry.title;
       button.append(icon, label); button.addEventListener('click', () => { if (selected?.id !== entry.id) selectTool(entry); }); fragment.append(button);
     }
     if (!matched.length) { const empty = document.createElement('p'); empty.className = 'nav-empty'; empty.textContent = '没有匹配的工具，试试英文名或其他分类。'; fragment.append(empty); }
-    $('tools').replaceChildren(fragment); $('tools').scrollTop = scroll;
+    $('tools').replaceChildren(fragment); $('tools').scrollTop = focused ? scroll : 0;
+    if (focused) $('tools').querySelector('[aria-current]')?.focus({ preventScroll: true });
     $('tool-count').textContent = matched.length === entries.length ? entries.length + ' 个工具入口' : matched.length + ' / ' + entries.length + ' 个工具入口';
   }
   function selectTool(entry) {
+    base64Input.clear();
     idRevision++; clearTimeout(idTimer); idInput.value = ''; idDetails.replaceChildren();
     radixFields.clear();
-    generatedText = ''; qrReadInput = ''; hashFile = null;
+    generatedText = ''; qrDraft = ''; byteFile = null;
+    queries.jsonpath = queries.jmespath = '';
+    compactInput.value = inspectInput.value = regexInput.value = '';
+    if (editorReady) $('input').value = '';
     selected = entry;
     values = Object.fromEntries(Object.entries(entry.contract?.fields || {}).map(([key, spec]) => [key, spec.default]));
     Object.assign(values, entry.defaults);
@@ -346,8 +396,8 @@ export async function mountDeveloperUtils() {
     $('file').value = '';
     $('input-heading').textContent = entry.tool === 'diffs' ? '原始文本' : '输入';
     renderFields(); updateLayout(); updateLanguage(); renderNavigation(); renderActions();
-    document.querySelector('.workspace').scrollTop = 0;
-    invalidate(editorError || (editorReady ? entry.id === 'unixtime' ? '已填入当前时间。' : '就绪 · 输入内容或载入示例。' : '工具目录已就绪，正在加载编辑器…'), false);
+    for (const panel of document.querySelectorAll('.workspace, .editors, .editor-panel')) panel.scrollTop = 0;
+    invalidate(editorError || (editorReady ? '' : '正在加载编辑器…'));
   }
   function updateLayout() {
     const layout = layoutFor(selected);
@@ -359,12 +409,14 @@ export async function mountDeveloperUtils() {
     regexInput.hidden = selected.id !== 'regextester';
     $('editors').dataset.namedId = String(['v3', 'v5'].includes($('operation').value));
     $('editors').dataset.tool = selected.id;
-    $('input-heading').textContent = selected.tool === 'base64Image' ? 'Base64 / Data URL' : selected.tool === 'diffs' ? '原始文本' : '输入';
+    const readingQr = selected.tool === 'qrCode' && $('operation').value === 'parse';
+    $('input-heading').textContent = selected.tool === 'base64Image' ? 'Base64 / data URL' : readingQr ? '图片 data URL' : selected.tool === 'diffs' ? '原始文本' : selected.tool === 'base64' && $('operation').value === 'decode' ? 'Base64 / data URL' : '输入';
+    $('input').setAttribute('placeholder', readingQr ? '粘贴图片 data URL 或选择文件' : selected.id === 'certdecoder' ? 'PEM 证书或 Base64 DER' : selected.tool === 'base64Image' ? 'Base64、data URL 或 CSS url(…)' : '');
     $('output-panel').querySelector('h2').textContent = selected.tool === 'base64Image' ? '图片' : selected.local ? '预览' : '结果';
     imageTextActions.hidden = selected.tool !== 'base64Image'; pasteImage.hidden = !['base64Image', 'qrCode'].includes(selected.tool);
     qrTemplates.hidden = selected.tool !== 'qrCode'; qrTemplates.value = '';
     clearOutput.hidden = !['uuidtool', 'loremipsum', 'randomstringgenerator', 'base64image'].includes(selected.id);
-    htmlFormat.hidden = reloadPreview.hidden = selected.local !== 'html';
+    reloadPreview.hidden = selected.local !== 'html';
     openPreview.hidden = selected.local !== 'html' && selected.tool !== 'markdown';
     $('copy').textContent = selected.tool === 'base64Image' || selected.tool === 'qrCode' && $('operation').value === 'generate' ? '复制图片' : '复制';
     if (selected.tool === 'base64Image') $('output-panel').querySelector('.panel-actions').prepend($('open-file'));
@@ -374,7 +426,8 @@ export async function mountDeveloperUtils() {
     if (layout === 'color') colorInputRow.append(compactInput, colorPicker);
     else { colorInputRow.before(compactInput); $('input-panel').querySelector('.panel-bar').append(colorPicker); }
     copyCompact.hidden = layout !== 'compact' || selected.id === 'unixtime';
-    $('sample').hidden = $('open-file').hidden = selected.id === 'unixtime';
+    $('open-file').hidden = selected.id === 'unixtime';
+    $('open-file').textContent = selected.tool === 'base64' && $('operation').value === 'decode' ? 'Base64 文件' : '文件';
     timeSettingsButton.hidden = selected.id !== 'unixtime';
     if (timeSettings.matches(':popover-open')) timeSettings.hidePopover();
     colorFields.hidden = colorPicker.hidden = layout !== 'color';
@@ -428,8 +481,14 @@ export async function mountDeveloperUtils() {
         const button = document.createElement('button'); button.type = 'button';
         button.textContent = selected.tool === 'qrCode' ? operation === 'parse' ? '读取二维码图片' : '生成二维码' : labels[operation] || operation.toUpperCase(); button.setAttribute('aria-pressed', String(operation === $('operation').value));
         button.addEventListener('click', () => {
-          fieldValues(); $('operation').value = operation; renderFields(); updateLayout(); updateLanguage(); renderActions(); invalidate();
-          if (selected.tool === 'qrCode' && operation === 'parse') { $('file').click(); return; }
+          if (operation === $('operation').value) {
+            if (selected.tool === 'qrCode' && operation === 'parse') { $('file').click(); return; }
+            if (base64Input.length && (result || busy)) return;
+          }
+          changeOperation(operation);
+          operationButtons.querySelector('[aria-pressed=true]')?.focus({ preventScroll: true });
+          if (selected.tool === 'qrCode' && operation === 'parse' && !getInput()) { $('file').click(); return; }
+          if (!base64Input.length && !getInput() && selected.tool !== 'diffs') { $('input').focus(); return; }
           clearTimeout(automaticTimer); if (busy) pending = true; else run();
         });
         operationButtons.append(button);
@@ -455,10 +514,10 @@ export async function mountDeveloperUtils() {
       const control = document.createElement(spec.enum ? 'select' : multiline ? 'textarea' : 'input');
       control.id = 'option-' + key;
       label.dataset.field = key;
-      if (spec.enum) control.append(...spec.enum.map(value => new Option(String(value), value)));
+      if (spec.enum) control.append(...spec.enum.map(value => new Option(value === '\t' ? 'Tab' : value === '' ? '无' : value === ' ' ? '空格' : String(value), value)));
       else if (spec.type === 'boolean') control.type = 'checkbox';
       else if (spec.type === 'integer') { control.type = 'number'; control.min = spec.minimum; control.max = spec.maximum; control.step = '1'; }
-      else { if (!multiline) control.type = 'text'; control.maxLength = 65536; control.spellcheck = false; control.autocomplete = 'off'; }
+      else { if (!multiline) control.type = key === 'secret' ? 'password' : 'text'; control.maxLength = 65536; control.spellcheck = false; control.autocomplete = 'off'; }
       if (spec.type === 'boolean') control.checked = values[key]; else control.value = values[key];
       if (selected.id === 'unixtime' && key === 'unit') {
         caption.className = 'sr-only';
@@ -469,13 +528,19 @@ export async function mountDeveloperUtils() {
       if (key === 'duplicates') for (const option of control.options) option.textContent = option.value === 'keep' ? '保留重复行' : '移除重复行';
       control.addEventListener('input', () => {
         fieldValues();
+        if (selected.tool === 'randomRecipe' && key === 'colors' && result) {
+          result.body.options.colors = values.colors;
+          clearPreview(); renderPreview(selected, result.body, result.value); return;
+        }
         if (['uuidtool', 'loremipsum'].includes(selected.id)) { revision++; message('参数已更新，下次生成时生效。'); }
         else invalidate();
         updateLanguage();
       });
-      if (selected.id === 'numberbase' && key === 'to') control.addEventListener('input', () => radixFields.setBase(values.to));
+      if (selected.id === 'numberbase' && key === 'to') control.addEventListener('input', () => {
+        if (radixFields.setBase(values.to)) values.from = values.to;
+      });
       if (selected.id === 'unixtime' && key === 'zone') control.addEventListener('input', () => { values.sourceZone = values.zone; });
-      if (['mode', 'language', 'plainTypes', 'declaration'].includes(key)) control.addEventListener('change', () => { fieldValues(); renderFields(); controls(); });
+      if (['mode', 'language', 'plainTypes', 'declaration'].includes(key)) control.addEventListener('change', () => { fieldValues(); renderFields(); controls(); fields.get(key)?.control.focus({ preventScroll: true }); });
       label.append(control); $('options').append(label); fields.set(key, { control, spec });
       if (selected.id === 'quicktype' && spec.type === 'boolean') label.prepend(control);
       if (selected.id === 'numberbase' && key === 'to') {
@@ -506,8 +571,9 @@ export async function mountDeveloperUtils() {
       if (selected.id === 'sqlformatter' && ['dialect', 'keywordCase'].includes(key)) $(key === 'dialect' ? 'input-panel' : 'output-panel').querySelector('.panel-bar').append(label);
       if (selected.id === 'jsonformatter' && key === 'expression') {
         const operation = $('operation').value;
+        control.dataset.query = operation === 'jmespath' ? 'jmespath' : 'jsonpath';
         caption.textContent = operation === 'jmespath' ? 'JMESPath' : 'JSONPath';
-        control.placeholder = operation === 'repair' ? '修复模式不使用 JSONPath' : operation === 'jmespath' ? 'tools[*]' : operation === 'jsonpath' ? '$.tools[*]' : '$.tools[*]（留空显示完整 JSON）';
+        control.placeholder = operation === 'jmespath' ? 'tools[*]' : operation === 'jsonpath' ? '$.tools[*]' : '$.tools[*]（留空显示完整 JSON）';
       }
       if (['urlencode', 'base64encode'].includes(selected.id)) $('input-panel').querySelector('.panel-bar').append(label);
       if (selected.tool === 'loremIpsum') $('output-panel').querySelector('.panel-bar').append(label);
@@ -563,7 +629,10 @@ export async function mountDeveloperUtils() {
       if (spec.type === 'integer' && (!Number.isInteger(value) || value < spec.minimum || value > spec.maximum)) throw new Error(spec.title + ' 必须在 ' + spec.minimum + '–' + spec.maximum + ' 之间');
       options[key] = value;
     }
-    const input = selected.tool === 'loremIpsum' && values.append ? generatedText : getInput();
+    const input = selected.tool === 'loremIpsum' && values.append ? generatedText : selected.tool === 'uuid' && !['v3', 'v5'].includes($('operation').value) ? '' : getInput();
+    if (selected.tool === 'regex' && !options.expression) throw new Error('请输入正则表达式');
+    if (['jsonpath', 'jmespath'].includes($('operation').value) && !options.expression.trim()) throw new Error('请输入查询表达式');
+    if (selected.tool === 'randomRecipe' && !['upper', 'lower', 'digits', 'words', 'symbols', 'custom'].some(key => options[key])) throw new Error('请至少选择一种字符或单词');
     if (input.length > 65536) throw new Error('输入最多 65536 个字符');
     const body = { operation: $('operation').value, input, options };
     if (JSON.stringify(body).length > 100000) throw new Error('单次参数超过 100000 字符，请缩小输入');
@@ -654,19 +723,28 @@ export async function mountDeveloperUtils() {
     if (entry.tool === 'svgToCss' || entry.id === 'curl2code') { $('output').hidden = false; $('result-tabs').hidden = true; }
   }
   async function run() {
-    if ($('run').disabled) return;
+    if ($('run').disabled || base64Input.length && result) return;
     clearTimeout(automaticTimer); pending = false;
     const current = ++revision, entry = selected, start = performance.now();
     try {
-      const body = inputValue(); busy = true; result = null;
-      if (entry.tool !== 'diffs') { clearPreview(); $('output').value = ''; }
-      else $('output-count').textContent = '正在比较…';
+      busy = true; result = null; clearPreview(); $('output').value = ''; $('output-count').textContent = '处理中…';
+      const body = inputValue();
       controls(); message('正在本地处理…');
       let value, markdown;
-      if (entry.local) { if (entry.local === 'markdown') markdown = await PageAgent.ui.load('markdown'); value = body.input; }
+      if (entry.tool === 'base64' && body.operation === 'decode' && base64Input.length) {
+        value = await base64Input.decode(() => current === revision && !closed && permitted());
+        if (!value) return;
+      } else if (entry.local) { if (entry.local === 'markdown') markdown = await PageAgent.ui.load('markdown'); value = body.input; }
       else value = (await request('POST', entry.contract.operationUris[body.operation], { input: body.input, options: body.options })).value;
       if (entry.tool === 'markdown') { markdown = await PageAgent.ui.load('markdown'); value = DOMPurify.sanitize(value); }
       if (current !== revision || closed) return;
+      if (entry.tool === 'base64' && body.operation === 'decode') {
+        const decoded = showDecodedFile(value, $('preview'), $('output'));
+        previewUrl = decoded.url;
+        result = { entry, body, value, file: true, text: decoded.text, binary: decoded.text === undefined };
+        $('output-count').textContent = result.binary ? '' : decoded.summary; $('result-kind').textContent = '';
+        message('解码完成'); return;
+      }
       const file = ['qrCode', 'barcode'].includes(entry.tool) && body.operation === 'generate' && ['image/svg+xml', 'image/png'].includes(value?.mime);
       result = { entry, body, value, file, text: file ? value.content : entry.id === 'curl2code' ? value.code : entry.id === 'regextester' ? value.output : entry.tool === 'qrCode' && body.operation === 'parse' ? value.text : textValue(value) };
       if (entry.id === 'quicktype' && value.files) {
@@ -675,16 +753,16 @@ export async function mountDeveloperUtils() {
         codeFiles.hidden = false; result.text = value.files[codeFiles.value];
       } else codeFiles.hidden = true;
       if (entry.tool === 'loremIpsum') generatedText = result.text;
-      if (entry.tool === 'qrCode' && body.operation === 'parse') { $('input').value = value.text; $('input-count').textContent = value.text.length.toLocaleString() + ' 字符'; }
       $('output').value = result.text;
       if (value && typeof value === 'object' && !file && !['curl2code', 'regextester', 'qrcode', 'quicktype'].includes(entry.id)) $('output').setAttribute('language', 'json');
       $('output-count').textContent = result.text.length.toLocaleString() + ' 字符';
       $('result-kind').textContent = Math.round(performance.now() - start) + ' ms';
       renderPreview(entry, body, value, markdown);
-      message(entry.local ? '预览已生成 · 复制和下载保留输入源码。' : '处理完成 · 输入和结果仅保留在当前页面。');
+      message(entry.local ? '预览已生成 · 复制和下载保留输入源码' : result.text === '' ? '处理完成 · 结果为空' : '处理完成');
     } catch (error) {
       if (current === revision) {
-        if (entry.tool === 'diffs') { result = null; clearPreview(); $('output').value = ''; $('output-count').textContent = '比较失败'; }
+        result = null; clearPreview(); $('output').value = ''; $('output-count').textContent = '处理失败';
+        codeFiles.hidden = true;
         message(error.message, true);
       }
     }
@@ -699,7 +777,7 @@ export async function mountDeveloperUtils() {
     if (!result) return;
     const { value, entry, body, text } = result;
     let content = text, mime = 'text/plain;charset=utf-8', filename = entry.id + '.txt';
-    if (result.file) { content = value.encoding === 'base64' ? Uint8Array.from(atob(value.content), char => char.charCodeAt(0)) : value.content; mime = value.mime; filename = value.filename; }
+    if (result.file) { content = fileBlob(value); mime = value.mime; filename = value.filename; }
     else if (entry.id === 'quicktype' && value.files) filename = codeFiles.value;
     else if (entry.tool === 'base64Image' && body.operation === 'decode') {
       const match = /^data:(image\/(?:png|jpeg|gif|webp));base64,(.*)$/.exec(value);
@@ -711,18 +789,21 @@ export async function mountDeveloperUtils() {
       content = '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'"><title>Markdown</title><style>' + css + '</style></head><body>' + text + '</body></html>';
       filename = 'markdown.html'; mime = 'text/html;charset=utf-8';
     }
-    else if ($('output').getAttribute('language') === 'json') { filename = entry.id + '.json'; mime = 'application/json'; }
+    else {
+      const language = entry.tool === 'serialize' ? body.options.to : entry.tool === 'code' ? body.options.language : entry.id === 'quicktype' ? body.options.language : entry.tool === 'htmlToJsx' ? 'jsx' : $('output').getAttribute('language');
+      const suffix = { javascript: 'js', typescript: 'ts', python: 'py', csharp: 'cs', kotlin: 'kt', rust: 'rs', protobuf: 'proto', phpObject: 'php', plaintext: 'txt' }[language] || language;
+      filename = (entry.id === 'quicktype' ? body.options.name.replace(/[^\w-]/g, '_') : entry.id) + '.' + (entry.id === 'phpserializer' ? 'txt' : suffix);
+      if (suffix === 'json') mime = 'application/json';
+    }
     if (open && entry.local === 'html') { content = $('preview').querySelector('iframe')?.srcdoc; if (!content) return; mime = 'text/html;charset=utf-8'; }
-    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+    const url = URL.createObjectURL(content instanceof Blob ? content : new Blob([content], { type: mime }));
     const anchor = document.createElement('a'); anchor.href = url;
     if (open) { anchor.target = '_blank'; anchor.rel = 'noopener noreferrer'; } else anchor.download = filename;
-    anchor.click(); setTimeout(() => URL.revokeObjectURL(url), open ? 60000 : 1000);
+    try { anchor.click(); if (!open) void notify('已请求下载 ' + filename); }
+    finally { setTimeout(() => URL.revokeObjectURL(url), open ? 60000 : 1000); }
   }
   function bindEditors() {
-    for (const id of ['input', 'other']) $(id).addEventListener('input', () => {
-      if (id === 'input' && selected.tool === 'qrCode' && $('operation').value === 'parse') { $('operation').value = 'generate'; qrReadInput = ''; renderFields(); updateLayout(); updateLanguage(); renderActions(); }
-      invalidate();
-    });
+    for (const id of ['input', 'other']) $(id).addEventListener('input', () => invalidate());
   }
   async function loadEditors() {
     if (editorReady || loading || closed) return;
@@ -731,7 +812,7 @@ export async function mountDeveloperUtils() {
       await PageAgent.ui.load('code-editor');
       if (closed) return;
       editorReady = true; bindEditors();
-      invalidate(permitted() || selected.local ? '就绪 · 输入内容或载入示例。' : '工具目录已加载，执行工具前请恢复应用权限。');
+      invalidate();
       parameterReceiver = receiveLaunch;
     } catch (error) { editorError = '编辑器加载失败：' + error.message + '。点击「重新加载」重试。'; message(editorError, true); }
     finally { loading = false; controls(); }
@@ -752,6 +833,7 @@ export async function mountDeveloperUtils() {
       if (['compact', 'color', 'radix'].includes(layoutFor(entry)) && /[\r\n]/.test(payload.input)) throw new Error('此工具只接收单行文本，请选择其他工具。');
       selectTool(entry);
       $('operation').value = payload.operation;
+      if (entry.tool === 'base64') { renderFields(); updateLayout(); updateLanguage(); renderActions(); base64Input.load(payload.input); return; }
       setInput(payload.input);
       if (selected.id === 'numberbase') radixFields.update({ 10: payload.input });
       renderFields(); updateLayout(); updateLanguage(); renderActions();
@@ -762,12 +844,15 @@ export async function mountDeveloperUtils() {
   $('search').addEventListener('input', renderNavigation);
   $('category').addEventListener('change', renderNavigation);
   $('search').addEventListener('keydown', event => {
+    if (event.isComposing) return;
     if (event.key === 'Escape') { $('search').value = ''; renderNavigation(); }
     if (event.key === 'ArrowDown') { event.preventDefault(); $('tools').querySelector('button')?.focus(); }
-    if (event.key === 'Enter') $('tools').querySelector('button')?.click();
+    if (event.key === 'Enter') { event.preventDefault(); $('tools').querySelector('button')?.click(); $('tools').querySelector('[aria-current]')?.focus(); }
   });
   $('run').addEventListener('click', run);
-  $('operation').addEventListener('change', () => { fieldValues(); renderFields(); updateLayout(); updateLanguage(); renderActions(); invalidate(); });
+  $('operation').addEventListener('change', () => {
+    changeOperation($('operation').value); $('operation').focus({ preventScroll: true });
+  });
   $('clear').addEventListener('click', () => { setInput(''); radixFields.clear(); generatedText = ''; invalidate('已清空输入。'); });
   $('swap-inputs').addEventListener('click', () => {
     const original = $('input').value; $('input').value = $('other').value; $('other').value = original;
@@ -782,31 +867,40 @@ export async function mountDeveloperUtils() {
     renderFields(); updateLayout(); updateLanguage(); invalidate('已载入示例。');
   });
   $('paste').addEventListener('click', async () => {
+    if (selected.tool === 'base64') { clearTimeout(automaticTimer); pending = false; }
     const current = revision;
     try {
-      const value = await navigator.clipboard.readText(); if (current !== revision) return; if (value.length > 65536) throw new Error('剪贴板文本超过 65536 字符');
-      if (selected.tool === 'qrCode' && $('operation').value === 'parse') { $('operation').value = 'generate'; qrReadInput = ''; renderFields(); updateLayout(); updateLanguage(); renderActions(); }
+      const value = await navigator.clipboard.readText(); if (current !== revision) return;
+      if (selected.tool === 'base64') { setInput(''); base64Input.load(value); return; }
+      if (value.length > 65536) throw new Error('剪贴板文本超过 65536 字符');
+      if (['compact', 'color', 'radix'].includes(layoutFor(selected)) && /[\r\n]/.test(value.trim())) throw new Error('此工具只接受单行文本');
       setInput(value); invalidate('已粘贴。');
     }
-    catch (error) { if (current === revision) message('无法读取剪贴板，请直接粘贴到编辑器：' + error.message, true); }
+    catch (error) {
+      if (current !== revision) return;
+      if (selected.tool === 'base64' && !result && !busy) schedule();
+      message('无法读取剪贴板，请直接粘贴到编辑器：' + error.message, true);
+    }
   });
   $('open-file').addEventListener('click', () => $('file').click());
   $('file').addEventListener('change', async event => {
     const file = event.target.files[0], current = revision, entry = selected, operation = $('operation').value;
     if (!file || !entry) return;
     try {
-      if (entry.id === 'hashing') {
-        if (file.size > 49152) throw new Error('文件哈希最多 48 KiB（工具输入限制）');
+      if (entry.tool === 'base64' && operation === 'decode') { base64Input.read(file); return; }
+      if (entry.id === 'hashing' || entry.tool === 'base64' && operation === 'encode') {
+        if (file.size > 49152) throw new Error('文件最多 48 KiB（工具输入限制）');
         const dataUrl = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file); });
         if (current === revision) {
           setInput('文件：' + file.name + '\n' + file.size + ' 字节 · 按原始字节计算；粘贴文本或清空可返回文本输入。');
-          hashFile = { content: dataUrl.slice(dataUrl.indexOf(',') + 1), size: file.size }; values.inputEncoding = 'base64'; invalidate('已读取 ' + file.name + ' 的原始字节。');
+          byteFile = { content: dataUrl.slice(dataUrl.indexOf(',') + 1), size: file.size }; values.inputEncoding = 'base64'; invalidate('已读取 ' + file.name + ' 的原始字节。');
         }
         return;
       }
       const image = entry.tool === 'base64Image' || entry.tool === 'qrCode' && operation === 'parse';
       if (file.size > (entry.tool === 'base64Image' ? 32768 : 262144)) throw new Error('文件过大；图片编解码最多 32 KiB，其他输入文件最多 256 KiB');
-      const value = image ? await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file); }) : await file.text();
+      const value = image ? await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = () => reject(reader.error); reader.readAsDataURL(file); }) : new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+      if (['compact', 'color', 'radix'].includes(layoutFor(entry)) && /[\r\n]/.test(value.trim())) throw new Error('此工具只接受单行文本');
       if (value.length > 65536) throw new Error('文件内容超过 65536 字符，请缩小输入');
       if (current === revision) { setInput(value); if (entry.tool === 'base64Image') imageFormat.value = 'dataUrl'; invalidate('已读取 ' + file.name + '。'); }
     } catch (error) { if (current === revision) message(error.message, true); }
@@ -841,14 +935,25 @@ export async function mountDeveloperUtils() {
   });
   $('download').addEventListener('click', () => { try { download(); } catch (error) { message(error.message, true); } });
   $('use-output').addEventListener('click', () => {
-    if (!result) return;
+    if (!result || result.binary) return;
+    if (selected.tool === 'base64' && $('operation').value === 'encode' && result.text.length > 65536) {
+      const text = result.text; changeOperation('decode'); base64Input.load(text); return;
+    }
     if (result.text.length > 65536) { message('结果超过输入的 65536 字符上限，请复制需要的部分。', true); return; }
-    setInput(result.text); invalidate('结果已用作输入。');
+    const text = result.text, target = entries.find(entry => entry.id === reverseTools[selected.id]);
+    const reverse = selected.tool === 'qrCode' ? 'generate' : reverseModes[$('operation').value];
+    if (target) {
+      const delimiter = values.delimiter;
+      $('search').value = ''; $('category').value = ''; selectTool(target);
+      if (fields.has('delimiter')) fields.get('delimiter').control.value = delimiter;
+      $('tools').querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' });
+    } else if (selected.operations.includes(reverse)) changeOperation(reverse);
+    setInput(text); invalidate('结果已用作输入。'); $('input').focus();
   });
   $('copy-node').addEventListener('click', () => {
     if (!selected?.contract) return;
     try {
-      const body = inputValue(), node = { id: 'utility_' + crypto.randomUUID().replace(/-/g, ''), type: selected.contract.nodeType, title: selected.title, params: { operation: body.operation, input: body.input, ...body.options } };
+      const body = inputValue(), node = { nodeId: 'utility_' + crypto.randomUUID().replace(/-/g, ''), type: selected.contract.nodeType, title: selected.title, params: { operation: body.operation, input: body.input, ...body.options } };
       copy(JSON.stringify(node, null, 2), '已复制，可在流程「添加节点 → 粘贴节点 JSON」中添加。');
     } catch (error) { void notify(error.message, true); }
   });
@@ -859,20 +964,29 @@ export async function mountDeveloperUtils() {
   const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
   $('search-key').textContent = modifier + ' K'; $('run-key').textContent = modifier + ' ↵';
   document.addEventListener('keydown', event => {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey || $('about').open) return;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing || $('about').open) return;
     if (event.key.toLowerCase() === 'k') { event.preventDefault(); $('search').focus(); $('search').select(); }
     if (event.key === 'Enter') { event.preventDefault(); run(); }
   }, { capture: true });
   $('category').append(...[...new Set(entries.map(entry => entry.group))].map(group => new Option(group, group)));
   selectTool(entries.find(entry => entry.id === 'unixtime') || entries[0]);
+  let allowed = permitted();
   PageAgent.onChange(event => {
-    if (event.change === 'permissions' || event.change === 'state') {
-      if (!permitted()) invalidate('工具执行权限已关闭，可继续浏览目录或使用本地预览。');
-      controls();
+    if (event.change === 'permissions' || event.change === 'disconnected' || event.change === 'error' && syncing) {
+      syncing = event.change === 'permissions'; disconnected = !syncing;
+      if (base64Input.length) invalidate(); else controls();
     }
-    if (['deleted', 'imported'].includes(event.change)) { closed = true; invalidate('应用内容已变化，请重新加载页面。'); }
-    if (event.change === 'disconnected') invalidate('应用连接已断开，可重新处理或重新加载页面。');
+    if (event.change === 'state' && !closed) {
+      const resume = syncing || disconnected;
+      syncing = disconnected = false;
+      if (!selected.local && (allowed !== permitted() || resume && !result)) {
+        invalidate();
+        if (selected.id === 'uuidtool') idInput.dispatchEvent(new Event('input'));
+      }
+      allowed = permitted(); controls();
+    }
+    if (['deleted', 'imported'].includes(event.change)) { closed = true; base64Input.clear(); invalidate('应用内容已变化，请重新加载页面。'); }
   });
   await loadEditors();
-  window.addEventListener('pagehide', () => { closed = true; revision++; idRevision++; clearTimeout(idTimer); clearTimeout(automaticTimer); panelObserver.disconnect(); cancelAnimationFrame(panelLayoutFrame); clearPreview(); }, { once: true });
+  window.addEventListener('pagehide', () => { closed = true; revision++; idRevision++; clearTimeout(idTimer); clearTimeout(automaticTimer); panelObserver.disconnect(); cancelAnimationFrame(panelLayoutFrame); base64Input.clear(); result = null; clearPreview(); }, { once: true });
 }

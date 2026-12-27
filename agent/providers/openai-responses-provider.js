@@ -141,21 +141,8 @@
     }
   }
 
-  function parseUsage(raw) {
-    raw = raw || {};
-    var details = raw.input_tokens_details || {};
-    var cached = Number(details.cached_tokens) || 0;
-    var cacheWrite = Number(details.cache_write_tokens) || 0;
-    var input = Number(raw.input_tokens) || 0;
-    var output = Number(raw.output_tokens) || 0;
-    return {
-      inputTokens: Math.max(0, input - cached - cacheWrite),
-      outputTokens: output,
-      totalTokens: Number(raw.total_tokens) || input + output,
-      cacheReadTokens: cached,
-      cacheWriteTokens: cacheWrite,
-      reasoningTokens: Number(raw.output_tokens_details && raw.output_tokens_details.reasoning_tokens) || 0,
-    };
+  function parseUsage(raw, previous) {
+    return utils.openAIUsage(raw, API_STYLE, previous);
   }
 
   function statusFinish(status, details) {
@@ -229,13 +216,9 @@
       if (tools.length) body.tools = tools;
       var temperature = numberSetting(settings.temperature);
       var topP = numberSetting(settings.topP);
-      // Keep the main Responses request unbounded. The context builder still
-      // reserves output space for fitting the prompt, but that reserve is not
-      // an API generation cap. Summary requests remain explicitly bounded.
-      var maxTokens = input.purpose === 'context_summary'
-        ? Math.max(0, Math.floor(Number(input.maxOutputTokens) || Number(settings.maxTokens) || 0))
-        : 0;
-      if (maxTokens) body.max_output_tokens = Math.max(16, maxTokens);
+      if (input.purpose === 'context_summary' && input.responseFormat && input.responseFormat.type === 'json_schema') {
+        body.text = { format: utils.cloneJson(input.responseFormat) };
+      }
       var assistantEffort = String(settings.reasoningEffort || '').trim();
       var effort = assistantEffort && assistantEffort !== 'auto'
         ? assistantEffort
@@ -278,6 +261,8 @@
       });
       body = compatibleRequest.body;
       headers = compatibleRequest.headers;
+      var diagnostic = input.summaryDiagnostics;
+      if (diagnostic) diagnostic.format = body.text && body.text.format ? 'json_schema' : 'prompt';
       requestedReasoningSummary = !!(body.reasoning && body.reasoning.summary && body.reasoning.summary !== 'none');
       var opened = null;
       var responseId = '';
@@ -286,6 +271,7 @@
       var finish = '';
       var endTurn;
       var sawTerminal = false;
+      var summaryTextSnapshot = '';
       var slots = new Map();
       var blocks = [];
       // Retain completed stream slots for the terminal reconciliation pass.
@@ -511,6 +497,10 @@
       }
 
       function finalizeItem(outputIndex, item, preferredSlot) {
+        if (diagnostic && item.type === 'message') {
+          if (item.status && item.status !== 'completed') diagnostic.incompleteMessage = true;
+          if (Array.isArray(item.content) && item.content.some(function (part) { return part && part.type === 'refusal'; })) diagnostic.refused = true;
+        }
         if (item.type === 'function_call') {
           emitToolProgress(finalizeToolCall(outputIndex, item));
           return null;
@@ -554,11 +544,15 @@
 
       function finalizeResponse(response) {
         sawTerminal = true;
+        if (diagnostic) {
+          if (!response.status && !diagnostic.incompleteReason) diagnostic.incompleteReason = 'missing_response_status';
+          else if (response.end_turn === false && !diagnostic.incompleteReason) diagnostic.incompleteReason = 'end_turn_false';
+          if (typeof response.output_text === 'string') summaryTextSnapshot = response.output_text;
+        }
         responseId = String(response && response.id || responseId || '');
         responseModel = String(response && response.model || responseModel || '');
         if (response && response.end_turn === true) endTurn = true;
         else if (response && response.end_turn === false) endTurn = false;
-        if (response && response.usage) usage = parseUsage(response.usage);
         var claimedMessageSlots = new Set();
         (response && Array.isArray(response.output) ? response.output : []).forEach(function (item, index) {
           // response.completed is a reconciliation snapshot. Re-run the same
@@ -579,11 +573,13 @@
           url: endpoint,
           headers: headers,
           body: body,
+          omitOutputLimits: input.purpose === 'context_summary',
           signal: input.signal,
           timeoutMs: settings.timeoutMs || service.timeoutMs || service.requestTimeoutMs,
           maxRetries: settings.maxRetries !== undefined ? settings.maxRetries : service.maxRetries,
           maxRetryDelayMs: settings.maxRetryDelayMs || service.maxRetryDelayMs,
           trace: input.providerTrace,
+          summaryDiagnostics: input.summaryDiagnostics,
         });
       }
 
@@ -618,12 +614,34 @@
       try {
         opened = await openWithCompatibilityFallbacks();
         emit(input, { type: 'model_start', apiStyle: API_STYLE, model: model });
-        for await (var sse of SSE.iterate(opened.response.body, opened.signal)) {
+        for await (var sse of SSE.responseEvents(opened, diagnostic)) {
           if (opened.touch) opened.touch();
-          if (sse.event === 'error') throw new Error(sse.data || 'OpenAI Responses SSE error');
+          if (sse.event === 'error') {
+            if (diagnostic) {
+              var failure = SSE.parseJson(sse, diagnostic);
+              utils.observeSummary(input, API_STYLE, { error: failure.error || failure, status: 'failed', usage: failure.usage });
+            }
+            throw new Error(sse.data || 'OpenAI Responses SSE error');
+          }
           if (sse.data.trim() === '[DONE]') continue;
-          var event = SSE.parseJson(sse);
+          var event = SSE.parseJson(sse, diagnostic);
+          if (sse.plain && !event.response && event.type !== 'error') event = { type: 'response.done', response: event };
           var type = String(event.type || sse.event || '');
+          if (event.response && event.response.usage) usage = parseUsage(event.response.usage, usage);
+          if (diagnostic) {
+            utils.observeSummary(input, API_STYLE, event.response);
+            if (type === 'error' || type === 'response.error' || event.error) {
+              utils.observeSummary(input, API_STYLE, { error: event.error || event, status: 'failed', usage: event.usage });
+              throw new Error('Responses summary request failed');
+            }
+            if (type === 'response.refusal.delta' || type === 'response.refusal.done') diagnostic.refused = true;
+            if (type === 'response.incomplete') diagnostic.responseStatus = 'incomplete';
+            if (type === 'response.failed') diagnostic.responseStatus = 'failed';
+            if (sawTerminal) {
+              diagnostic.incompleteReason = 'event_after_terminal';
+              throw new Error('Responses summary received data after terminal response');
+            }
+          }
           if (type === 'response.created') {
             responseId = String(event.response && event.response.id || responseId || '');
             responseModel = String(event.response && event.response.model || responseModel || '');
@@ -662,6 +680,18 @@
           } else if (type === 'response.reasoning_text.done') {
             var completedRawReasoningSlot = reasoningSlotForEvent(event);
             if (completedRawReasoningSlot) completeRawReasoning(completedRawReasoningSlot, event.content_index, event.text);
+          } else if (diagnostic && (type === 'response.output_text.delta' || type === 'response.output_text.done')) {
+            var summaryText = slot(event.output_index, 'text') || createSlot(event.output_index, { type: 'message', id: event.item_id });
+            if (summaryText.type !== 'text') throw new Error('Unexpected Responses summary output type');
+            var parts = summaryText.parts || (summaryText.parts = new Map());
+            var partIndex = Number(event.content_index) || 0;
+            if (type === 'response.output_text.done') {
+              if (typeof event.text === 'string') parts.set(partIndex, event.text);
+              summaryText.block.text = Array.from(parts.values()).join('');
+            } else {
+              parts.set(partIndex, (parts.get(partIndex) || '') + String(event.delta || ''));
+              summaryText.block.text += String(event.delta || '');
+            }
           } else if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
             var textSlot = slot(event.output_index, 'text');
             if (textSlot) {
@@ -692,7 +722,7 @@
             }
           } else if (type === 'response.output_item.done') {
             finalizeItem(Number(event.output_index), event.item || {});
-          } else if (type === 'response.completed' || type === 'response.incomplete') {
+          } else if (type === 'response.completed' || type === 'response.incomplete' || diagnostic && type === 'response.done') {
             finalizeResponse(event.response || {});
           } else if (type === 'response.failed') {
             sawTerminal = true;
@@ -703,7 +733,10 @@
           }
         }
         if (opened.signal.aborted) throw utils.normalizeError(null, opened.signal);
-        if (!sawTerminal) throw new Error('OpenAI Responses stream ended before a terminal response event');
+        if (!sawTerminal) {
+          if (diagnostic && diagnostic.received) diagnostic.incompleteReason = 'missing_terminal_event';
+          throw new Error('OpenAI Responses stream ended before a terminal response event');
+        }
         var calls = [];
         var replayBlocks = blocks.map(function (block, index) {
           if (block.type !== 'tool_call') return block;
@@ -723,6 +756,7 @@
         var content = replayBlocks.filter(function (block) {
           return block.type === 'text' && block.phase !== 'commentary';
         }).map(function (block) { return block.text; }).join('');
+        if (!content && diagnostic && summaryTextSnapshot) content = summaryTextSnapshot;
         var hasRawReasoning = false;
         var reasoning = replayBlocks.filter(function (block) {
           return block.type === 'reasoning';
@@ -755,6 +789,7 @@
         return result;
       } catch (error) {
         var normalized = utils.normalizeError(error, opened && opened.signal || input.signal);
+        if (usage.cacheReadKnown || usage.totalTokens > 0) normalized.providerUsage = usage;
         if (opened && opened.failTrace) await opened.failTrace(normalized);
         emit(input, {
           type: 'model_end', apiStyle: API_STYLE, model: model,

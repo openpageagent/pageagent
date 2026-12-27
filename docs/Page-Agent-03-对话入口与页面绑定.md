@@ -14,7 +14,9 @@ Conversation 是持久话题，generation 是话题中的一次运行。连续�
 | Flow `runAssistant` | 未指定 ID 时创建；指定 ID 时复用 | `/flows/{flowId}` 或 `/assistants/{assistantId}` | 节点传入的 `tabId`（可选） |
 | 扩展内 ARP | `POST /conversations` 创建；向已有 ID 发消息时复用 | `/conversations/{id}` | 请求 `tabId`，其次是话题的 `activeTabId` |
 
-外部 MCP 入口可读取已授权资源，不能创建、修改或启动对话；其页面目标规则见 [MCP 浏览器目标](./Page-Agent-11-MCP服务.md#浏览器目标)。
+每个 [ACP 会话](./Page-Agent-11-MCP服务.md#acp-接入)使用独立话题，后续消息沿用该话题。外部 MCP 请求受目标扩展的连接权限和[页面选择规则](./Page-Agent-11-MCP服务.md#浏览器目标)约束。
+
+配置中心和网页内对话面板显示[请求统计](./Page-Agent-07-提示词缓存.md#服务端缓存与统计)。展开工具记录可查看原始请求路径。
 
 ## 什么时候是新对话
 
@@ -25,6 +27,8 @@ Conversation 是持久话题，generation 是话题中的一次运行。连续�
 - steering、回答交互和取消运行：都不会新建 Conversation 或 generation。
 
 网页内面板将话题 ID 保存在当前 Tab 的 Session Storage，按助手区分。
+
+助手[卸载明细或生成摘要](./Page-Agent-09-ARP工具调用.md#话题治理)不会新建话题或删除原记录。
 
 ## 页面绑定
 

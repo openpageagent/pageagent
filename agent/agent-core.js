@@ -5,11 +5,15 @@
   var api = factory(commonJs ? {
     arp: require('../resources/protocol/index.js'),
     projection: require('./tool-result-projection.js'),
+    pluginHost: root.PageAgentPluginHost,
+    offloadedDetails: require('./offloaded-conversation-details.js'),
     runtimePermissions: require('../shared/system-runtime-permissions.js'),
     serverInfoDescription: require('../shared/server-info-description.js'),
   } : {
     arp: root.AgentResourceProtocol,
     projection: root.AgentToolResultProjection,
+    pluginHost: root.PageAgentPluginHost,
+    offloadedDetails: root.AgentOffloadedConversationDetails,
     runtimePermissions: root.SystemRuntimePermissions,
     serverInfoDescription: root.ServerInfoDescription,
   });
@@ -23,8 +27,6 @@
   var projection = deps.projection;
   var CORE_PERMISSION_SCOPE = deps.runtimePermissions.conversation.permissions.filter(function (permission) { return permission !== 'local.execute'; });
   var CORE_ROOT_METHODS = Object.freeze(Object.assign({}, deps.runtimePermissions.conversation.rootMethods, {
-    // /current is an internal, permission-free ground-truth clock resource;
-    // it is intentionally not an editable Assistant resource root.
     '/current': Object.freeze(['GET', 'OPTIONS']),
   }));
   var RESOURCE_METHODS = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
@@ -253,7 +255,9 @@
     }
     var routeRoot = text(resolved.route && resolved.route.root);
     var rootUri = routeRoot.startsWith('plugin-') ? '/plugins' : '/' + routeRoot;
-    if (!policy[rootUri] || policy[rootUri].indexOf(method) === -1) {
+    var currentPolicy = assistant && assistant.resourcePolicy && assistant.resourcePolicy.roots && assistant.resourcePolicy.roots['/current'];
+    var topicAction = method === 'POST' && resolved.route.template === projection.OFFLOADS_URI && !currentPolicy && exposed.includes('GET');
+    if (!topicAction && (!policy[rootUri] || policy[rootUri].indexOf(method) === -1)) {
       return denied('Assistant 策略不允许在所请求的资源根上使用此方法', {
         method: method, uri: uri, resourceRoot: rootUri,
       });
@@ -361,6 +365,8 @@
       var entry = clone(input.entry || {});
       entry.currentResource = canonicalResourceUri(entry.currentResource);
       var surface = clone(input.surface || {});
+      var recordingUris = new Set(input.recordingVisibleResourceUris || []);
+      var offloadScope = null;
       var trustedSurfacePageTarget = text(surface.type) === 'page' || text(surface.type) === 'sidepanel';
       var entryTabId = Number(entry.tabId) > 0 ? Number(entry.tabId) : 0;
       var surfaceTabId = trustedSurfacePageTarget && Number(surface.tabId) > 0 ? Number(surface.tabId) : 0;
@@ -401,6 +407,11 @@
         assistant,
         context.permissionScope
       );
+      context.offloadCapable = !!(options.journal && options.journalMaterializer && lease.conversationId === context.conversationId
+        && (context.allowedRouteMethods[projection.OFFLOADED_DETAILS_URI] || []).includes('GET')
+        && (surface.type !== 'scheduled' || (input.scheduleGrant || []).includes('GET')));
+      context.offloadWritable = context.offloadCapable && (context.allowedRouteMethods[projection.OFFLOADS_URI] || []).includes('POST')
+        && (surface.type !== 'scheduled' || (input.scheduleGrant || []).includes('POST'));
       var canReadModelService = context.permissionScope.indexOf('model-services.read') !== -1;
       var selectedResourceContextPromise = null;
       var authorizedRoutes = router.registry.routes;
@@ -415,6 +426,8 @@
             authorizedRouteCount = authorizedRoutes.length;
           }
           var snapshot = clone(context);
+          snapshot.nativeFlowLauncher = ['options', 'sidepanel', 'page', 'scheduled', 'messaging'].includes(surface.type)
+            || (surface.assistantInvocationKind === 'runAssistant' && surface.localCallerContext?.nativeFlow === true);
           // Keep cancellation runtime-only. The non-enumerable property is
           // available to PageResourceAdapter but cannot enter ARP payloads,
           // journal records, or model context serialization.
@@ -584,7 +597,65 @@
         }
       }
 
-      async function dispatchTool(call) {
+      async function canReadOffloadedTool(event) {
+        var record = event.payload || {};
+        var method = text(record.name).toUpperCase();
+        if (surface.type === 'scheduled' && !(input.scheduleGrant || []).includes(method)) return false;
+        if (method === 'ASK_USER' || record.errorCode === 'FORBIDDEN' || record.errorCode === 'CAPABILITY_UNAVAILABLE') return false;
+        var uri = requestPath(record.canonicalUri || record.requestTarget, method);
+        if (!uri || !projection.detailTargetAllowed(uri) || !event.toolCallId) return false;
+        var result = record.result || {};
+        if (event.type === 'tool_execution_completed' && !arp.isArpResponse(result) && result.kind !== 'recording-projection-ref') return false;
+        var decision = toolCallDecision(resourceRuntime, assistant, context.permissionScope, { name: method, arguments: { uri: uri } });
+        if (!decision.allowed) return false;
+        if (method === 'OPTIONS') {
+          var capabilities = result.capabilities;
+          return !!capabilities && (capabilities.routes || []).every(function (route) {
+            return route.methods.every(function (verb) { return (context.allowedRouteMethods[route.template] || []).includes(verb); });
+          }) && (capabilities.descriptors || []).every(function (item) {
+            return (item.requiredPermissions || []).every(function (permission) { return context.permissionScope.includes(permission); })
+              && toolCallDecision(resourceRuntime, assistant, context.permissionScope, { name: item.method, arguments: { uri: item.href } }).allowed;
+          });
+        }
+        if (!decision.methodContract || record.routeTemplate && record.routeTemplate !== decision.route.template) return false;
+        var descriptor = decision.methodContract;
+        var data = result.primary && result.primary.data;
+        if ((descriptor.permissions || []).some(function (permission) { return !context.permissionScope.includes(permission); })) return false;
+        if (router.authorize) {
+          var current = await router.authorize({
+            context: context, request: { method: method, uri: uri, body: { method: data && data.method } }, route: decision.route,
+            descriptor: Object.assign({}, descriptor, { requiredPermissions: descriptor.permissions || [] }),
+          });
+          if (current !== true && !(current && current.allowed)) return false;
+        }
+        if (decision.route.root === 'recordings') {
+          return result.kind === 'recording-projection-ref' && result.modelSnapshot !== undefined
+            && recordingUris.has(uri) && result.recordingUri === uri;
+        }
+        if (decision.route.root === 'mcp-calls' && data) {
+          var calls = Array.isArray(data.items) ? data.items : [data];
+          if (calls.some(function (item) { return !item || !context.selectedMcpServerIds.includes(item.serverId); })) return false;
+        }
+        if (decision.route.root === 'local' && method === 'POST') {
+          var params = router.registry.resolve(uri, method).params;
+          var target = data && data.target || record.details && record.details.target;
+          if (!resourceRuntime.localOperations || !params.connectionId) return false;
+          try { await resourceRuntime.localOperations.target(uri.split('/').pop(), params, context, target); }
+          catch (_) { return false; }
+        }
+        return true;
+      }
+      function governTopic(request, dispatch) {
+        var details = request.routeTemplate === projection.OFFLOADED_DETAILS_URI;
+        if (!context.offloadCapable || !details && !context.offloadWritable || !offloadScope) {
+          throw arp.arpError('FORBIDDEN', '当前话题治理能力不可用', { performed: 'no' });
+        }
+        var operation = details ? deps.offloadedDetails.read : request.method === 'POST'
+          ? deps.offloadedDetails.offload : deps.offloadedDetails.candidates;
+        return operation({ lease: lease, journal: options.journal, scope: offloadScope, modelRequestId: dispatch && dispatch.modelRequestId,
+          materializer: options.journalMaterializer, canReadTool: canReadOffloadedTool }, request.method === 'POST' ? request.body : request.query);
+      }
+      async function dispatchTool(call, dispatch) {
         var payload = clone(call.arguments || {});
         var methodName = text(call.name).toUpperCase();
         if (methodName === 'ASK_USER') {
@@ -605,7 +676,19 @@
           capabilityError.details = clone(capabilityDecision.details || {});
           throw capabilityError;
         }
-        var response = await scope.dispatch(methodName, payload);
+        var path = requestPath(payload.uri, methodName);
+        var topicCall = methodName === 'GET' && path === projection.OFFLOADED_DETAILS_URI || ['GET', 'POST'].includes(methodName) && path === projection.OFFLOADS_URI;
+        var response;
+        if (topicCall) {
+          var direct = clone(context);
+          direct.governTopic = function (request) { return governTopic(request, dispatch); };
+          if (methodName === 'POST') {
+            if (!context.offloadWritable || !offloadScope) throw arp.arpError('FORBIDDEN', '当前话题治理能力不可用', { performed: 'no' });
+            direct.actorId += ':topic:' + await arp.sha256([lease.conversationId, lease.branchId, lease.generationId]);
+            if (!Object.prototype.hasOwnProperty.call(payload, 'idempotencyKey') && dispatch && dispatch.idempotencyKey) payload.idempotencyKey = dispatch.idempotencyKey;
+          }
+          response = await router.dispatch(methodName, payload, direct);
+        } else response = await scope.dispatch(methodName, payload);
         var error = responseError(response);
         if (error) throw error;
         promoteDefaultTarget(response);
@@ -616,15 +699,13 @@
         var method = text(call.name).toUpperCase();
         var args = call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
           ? call.arguments : {};
-        if (method === 'OPTIONS') return { type: 'capabilities' };
-        if (args.responseMode === 'full') return { type: 'full' };
         if (method === 'ASK_USER') return { type: 'data' };
         var uri = text(args.uri);
-        if (!uri) return { type: 'data' };
+        if (!uri && method !== 'OPTIONS') return { type: 'data' };
         var routeUri = requestPath(uri, method);
         var resolved;
-        try { resolved = router.registry.resolve(routeUri, method); } catch (_) { resolved = null; }
-        var descriptor = clone(resolved && resolved.methodContract && resolved.methodContract.modelProjection
+        try { resolved = method !== 'OPTIONS' && router.registry.resolve(routeUri, method); } catch (_) { resolved = null; }
+        var descriptor = method === 'OPTIONS' ? { type: 'capabilities' } : clone(resolved && resolved.methodContract && resolved.methodContract.modelProjection
           || { type: 'data' });
         if (resolved && resolved.route) {
           if (method === 'GET' && /^(?:AppCodeField|AppSourceFile)$/.test(text(resolved.route.resourceType))) {
@@ -639,6 +720,11 @@
               && contract.preconditions.indexOf('if-match') !== -1);
           });
         }
+        if (method !== 'OPTIONS' && args.responseMode === 'full') descriptor = { type: 'full', contentProjection: descriptor };
+        if (deps.pluginHost && deps.pluginHost.isContributedResource(resolved ? resolved.adapter : router.registry.getAdapter(routeUri.split('/')[1]))) {
+          descriptor.pluginResource = true;
+        }
+        if (!context.offloadCapable) descriptor.detailUnavailable = true;
         return descriptor;
       }
       async function durableToolResult(call, result) {
@@ -705,6 +791,7 @@
       return Object.freeze({
         API_VERSION: API_VERSION,
         toolDispatcher: toolDispatcher,
+        setOffloadScope: function (scope) { offloadScope = scope; },
         allowedToolNames: allowedToolNames(resourceRuntime, assistant, context.permissionScope),
         isToolCallAllowed: function (call) {
           return toolCallDecision(resourceRuntime, assistant, context.permissionScope, call);
@@ -712,6 +799,7 @@
         securityContext: clone(context),
         addVisibleResourceUris: function (uris) {
           (Array.isArray(uris) ? uris : []).map(canonicalResourceUri).filter(function (uri) { return uri !== '/'; }).forEach(function (uri) {
+            if (uri.indexOf('/recordings/') === 0) recordingUris.add(uri);
             if (context.visibleResourceUris.indexOf(uri) === -1) context.visibleResourceUris.push(uri);
           });
           return context.visibleResourceUris.slice();

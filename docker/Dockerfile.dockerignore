@@ -20,14 +20,4 @@ docker/*
 !docker/start.cjs
 !docker/selkies.cjs
 !docker/openbox.xml
-!docker/selkies-2.1.0.patch
-mcp-server/**
-!mcp-server/*.js
-!mcp-server/package.json
-!mcp-server/package-lock.json
-!mcp-server/config
-!mcp-server/config/**
-!mcp-server/scripts
-!mcp-server/scripts/build-single.js
-!mcp-server/page-agent-mcp-server.cjs
-!mcp-server/*_LICENSE
+mcp-server

@@ -115,7 +115,7 @@
         return event;
       }
       var blob = await journal.getPayloadBlob(event.payloadRef.payloadId, event.payloadRef.sha256, options);
-      if (!blob) {
+      if (!blob || blob.conversationId !== event.conversationId) {
         var error = new Error('Externalized Journal payload is missing');
         error.code = 'PAYLOAD_MISSING';
         throw error;

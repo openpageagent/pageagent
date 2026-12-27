@@ -1,12 +1,12 @@
 # Page Agent MCP 服务
 
-MCP Server 提供服务端本地能力和 ARP 客户端通信。外部 Agent 通过 HTTP 使用本地能力或调用扩展；扩展通过配对的 WebSocket 使用服务端能力、发送邮件，也可调用同一服务端的其他客户端。支持多个服务端和多个客户端连接。
+外部 Agent 通过 HTTP 操作服务端的文件和桌面，或调用扩展和远端 MCP 工具。扩展通过 WebSocket 配对后，也能操作服务端、发送邮件或调用同一服务端的其他客户端。
 
 连接的「权限」控制经此连接进入当前扩展的远程操作，适用于 HTTP Agent 和客户端转发。读取／查询、写入、执行默认开启，删除默认关闭。
 
 经扩展转发的文件写入、删除分别需要远程「创建／修改」「删除」和目录写入权限；Bash 需要远程与目录的执行权限。远程权限按接口操作分类，不判断页面点击、脚本或 Bash 的业务含义。
 
-服务需 Node.js 22.16.0 或更高版本。外部客户端使用 Streamable HTTP，不支持 stdio。
+服务需要 Node.js 22.16.0 或更高版本。MCP 使用 Streamable HTTP，stdio 仅用于 [ACP 桥接](#acp-接入)。
 
 服务端可独立管理飞书、钉钉、QQ、企业微信、企业微信智能机器人及邮件账号，收发消息无需连接扩展。账号配置与浏览器触发规则见[平台消息插件](./Page-Agent-15-平台消息插件.md)。
 
@@ -14,7 +14,9 @@ MCP Server 提供服务端本地能力和 ARP 客户端通信。外部 Agent 通
 
 服务启动后，访问 `http://127.0.0.1:9998/config`，使用 HTTP Bearer 令牌登录，可管理账号和客户端授权。根路径 `/` 展示同一页面，与 `/mcp` 共用 HTTP 端口；自定义 `--http-port` 时按实际端口访问。
 
-配置页包含「账号管理」「连接配置」「运行状态」「审计日志」，分别用于账号与授权管理、HTTP 接入与配对、客户端与队列状态、审计查询。运行状态可每 5 秒刷新；审计展示最近 4 MB 中最多 100 条记录的元数据，可按关键词、级别、时间范围、客户端 ID 和事件组合筛选当前加载的记录，完整历史保存在状态目录 `audit` 中。日志保持单行，超长记录可点击「查看」阅读完整日志文本。
+- 「账号管理」和「研发工具」：管理账号与服务连接。
+- 「连接配置」：配对扩展、授权目录、接入 HTTP MCP 客户端或查看 ACP 示例。
+- 「运行状态」可每 5 秒刷新。「审计日志」可筛选最近 4 MB 中的最多 100 条记录，完整记录见 `<state-dir>/audit/`。
 
 账号、客户端和会话统一展示名称、标签、状态、ID 与操作按钮；仅操作按钮打开抽屉，复制和保存等操作通过底部浮层提示结果。连接日志独立保留本次服务运行最近 100 条连接状态，重启后清空；审计记录从磁盘读取操作、认证与授权行为。账号「配置」可设置固定回复，「消息」可查看收信及回复结果并手动回复；流程／对话触发规则在扩展「插件管理 → 平台消息 → 配置」中填写。
 
@@ -22,17 +24,19 @@ MCP Server 提供服务端本地能力和 ARP 客户端通信。外部 Agent 通
 
 重置 HTTP 令牌会使旧令牌和 HTTP 会话失效，需保存新令牌并更新外部客户端；WebSocket 配对不变。启动配置指定的令牌需修改部署配置后重启。
 
-扩展「连接配置 → 服务端独立配置」可填写地址并打开页面。已就绪连接的“打开配置页”按钮使用 WebSocket 地址的主机名及默认 HTTP 端口 `9998`，`ws` 对应 `http`，`wss` 对应 `https`；自定义端口或反向代理地址需在独立入口填写。
+在扩展「连接配置」中，点击已就绪连接的「打开配置页」或「权限 → 打开服务端配置」。默认使用 WebSocket 主机名和 HTTP 端口 `9998`，`ws` 对应 `http`，`wss` 对应 `https`。自定义端口或使用反向代理时，在浏览器直接访问实际地址下的 `/config`。
 
-HTTP 令牌保存在当前标签页的会话存储（sessionStorage）中，刷新页面后自动恢复登录；退出或凭据失效时清除。本页重置令牌后同步保存新令牌。令牌来源见[HTTP API](#http-api)。通过配对扩展的对话管理账号，见[配置账号](./Page-Agent-15-平台消息插件.md#配置账号)。
+HTTP 令牌保存在当前标签页的会话存储（sessionStorage）中，刷新页面后自动恢复登录；退出或凭据失效时清除。本页重置令牌后同步保存新令牌。令牌来源见[启动](#启动)。通过配对扩展的对话管理账号，见[配置账号](./Page-Agent-15-平台消息插件.md#配置账号)。
 
 局域网访问需绑定可访问的地址。HTTPS 反向代理需转发 `/config`、`/config/*`、`/api/config/*` 和 `/mcp`，并将公开页面来源（如 `https://mcp.example.com`）加入 `PAGE_AGENT_HTTP_CORS_ORIGINS`。`/api/config/*` 只接受 HTTP 操作者令牌，不向扩展 ARP 暴露。
 
 ## MCP 工具
 
-MCP 提供 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS` 六个方法工具，参数遵循 [ARP 协议](./Page-Agent-10-ARP协议.md)。`OPTIONS /` 返回服务端资源目录，具体路径的 `OPTIONS` 返回可用方法与参数。`ASK_USER` 仅用于扩展内对话。
+`tools/list` 只列 [ARP](./Page-Agent-10-ARP协议.md) 的 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`OPTIONS`。用 `OPTIONS /` 查资源目录，对具体路径用 `OPTIONS` 查参数。[远端工具](#客户端通信)按客户端查询，`ASK_USER` 仅用于扩展内对话。
 
-工具结果包含 ARP Envelope，写入 `content` 与 `structuredContent`；业务失败设置 `isError`。MCP 消息格式、方法或会话参数错误返回 JSON-RPC 错误；具体资源的参数校验失败返回 ARP 错误。截图保留内联图像。
+`content` 和 `structuredContent` 返回 ARP 响应，截图保留内联图像。消息格式、方法或会话错误返回 JSON-RPC 错误；资源参数或业务错误见 ARP 响应和 `isError`。
+
+远端工具成功时从 `primary.data` 读取结果；工具返回 `isError: true` 时，从 `UPSTREAM_FAILED` 的 `error.details.result` 读取。连接中断时可能没有结果，重试前先核对执行状态。
 
 HTTP Bearer 代表服务端操作者；WebSocket 身份由配对认证确定。客户端不能通过自报身份或权限扩大授权。
 
@@ -44,29 +48,60 @@ HTTP 本地能力独立于扩展，无需客户端 ID 或扩展在线。以下�
 
 | ARP 调用 | 用途 |
 | --- | --- |
-| `GET /local` | 服务端名称、工作目录、能力和调用链接 |
-| `GET /local/environment`、`GET /local/disk` | 服务端环境、内存与工作目录磁盘空间 |
+| `GET /local` | 服务端名称、当前 HTTP 操作者的目录授权、能力和调用链接 |
+| `GET /local/environment`、`GET /local/disk?workspaceId=…` | 服务端环境、内存与授权目录磁盘空间 |
 | `GET /local/desktop` | 平台支持的桌面动作 |
 | `POST /local/{operation}` | 文件、Bash 或桌面操作 |
 
-HTTP `/local` 始终指向当前服务端，不受扩展绑定影响。文件操作限定在启动工作目录内；Bash 从该目录启动，按服务端进程权限执行。HTTP Bearer 可使用本地及平台支持的桌面能力，不依赖扩展授权。
+`/local` 始终指向当前服务端。使用同一令牌的调用方共享[HTTP 操作者的目录权限](#目录与授权)，与扩展授权独立。
 
-本地操作使用 `/local` 返回的链接，通过具体路径的 `OPTIONS` 查询参数，无需 `connectionId` 或 `workspaceId`。`/clients/{clientId}/arp` 用于调用扩展资源。
+从 `GET /local` 选择目录。文件、Bash 和图片定位在请求体中传 `workspaceId`，磁盘查询在 URL 中传。相对路径和 Bash 启动位置以该目录为准，文件路径和符号链接不得越界。
 
 ### 客户端通信
 
+先用 `GET /clients` 选择目标，按 `type` 和 `links` 调用。扩展内给下表路径加前缀 `/connections/{connectionId}`，例如 `GET /connections/{connectionId}/clients`。查询需 `connections.read`，调用需 `connections.execute`。
+
 | ARP 调用 | 用途 |
 | --- | --- |
-| `GET /clients` | HTTP 查询服务端全部已连接客户端及总数 |
-| `POST /clients/{clientId}/arp` | HTTP 调用指定客户端 |
-| `GET /connections/{connectionId}/clients` | 扩展查询服务端全部已连接客户端及总数 |
-| `POST /connections/{connectionId}/clients/{clientId}/arp` | 扩展调用指定客户端 |
+| `GET /clients` | 列出在线扩展和可见的 HTTP MCP 客户端（含停用或离线项），`total` 为总数，`isSelf` 标识自己 |
+| `POST /clients/{clientId}/arp` | 向 `type=extension` 的扩展转发 `method` 和 `request`，返回链接属于目标扩展 |
+| `GET /clients/{clientId}/tools` | 查询 `type=mcp` 的工具目录，客户端 ID 为 `http:<配置ID>` |
+| `POST /clients/{clientId}/tools/{toolName}/calls` | 使用目录中的完整 `name`，按 `inputSchema` 填写 `{"arguments":{...}}` |
 
-转发请求体包含目标方法 `method` 和 ARP 参数 `request`；返回链接属于目标客户端。`connectionId` 是本扩展保存的服务端连接 ID，`clientId` 是目标客户端 ID。扩展查询需 `connections.read`，调用需 `connections.execute`。
+工具目录的 `q` 最多 1000 字符，按原名、调用名或描述匹配，不区分大小写。空白分隔的关键词任一命中即可；留空返回全部，无匹配返回空数组。
 
-连接与本地能力响应中的 `clients` 链接提供列表入口。列表含当前客户端，`total` 为服务端已连接客户端总数；`isSelf` 标识自己，自身不提供调用链接。默认助手具备连接查询权限。
+将 HTTP MCP 客户端传给 `/arp` 会返回 `CLIENT_TYPE_MISMATCH`。[调整应用权限](./Page-Agent-13-应用.md#通过-mcp-调整单项模块权限)仅限外部 HTTP MCP 操作者。
 
 服务端根据认证会话确认来源并拒绝自调用（`FORBIDDEN / SELF_CALL_FORBIDDEN`）。转发请求不能在目标扩展中继续转发；来源取消或断线会取消请求，结果未知时不自动重放。扩展本地操作仍受连接的目录与桌面授权约束。
+
+### HTTP MCP 客户端与内置配置
+
+在 `/config → 连接配置 → HTTP MCP 客户端` 点击「添加客户端」，填写名称、Streamable HTTP 地址和认证信息后保存。无需浏览器在线，不支持 stdio、旧式 `/sse`、浏览器 Cookie 或交互式 OAuth。
+
+HTTP 操作者可调用所有已启用的连接。要限定目标，在 `/mcp` 后加 `?mcpClientId=http:<配置ID>`。要允许扩展调用，展开「扩展使用授权」并勾选已配对的扩展。
+
+认证留空保留原值，修改地址后需重新填写。不要把凭据写进 URL。`<state-dir>/http-mcp-clients.json` 含明文令牌和请求头，请限制文件和备份的访问权限。
+
+服务端默认不预设客户端。自行打包时可在 `mcp-server/builtin-http-mcp-servers.json` 中预设，含凭据的清单请放在包外。
+
+用 `--http-mcp-servers-file <file>` 或 `PAGE_AGENT_HTTP_MCP_SERVERS_FILE` 指定外部清单，命令行优先。例如：
+
+```json
+{
+  "version": 1,
+  "servers": [{
+    "id": "container-example", "name": "示例 MCP",
+    "url": "https://mcp.example.com/mcp", "bearerToken": "<上游访问令牌>"
+  }]
+}
+```
+
+- 内置和页面配置合计最多 50 个客户端。`id` 唯一，长 1–100 字符，以字母或数字开头，可含点、下划线和连字符。
+- 请求头用 `headers` 或 `headersText`，不可并用。`Authorization` 与 `bearerToken` 二选一。
+- 内置连接参数只读，修改清单后重启生效。`authorizedClientIds` 默认为空；页面保存的扩展授权优先，重启后保留。
+- `timeoutMs` 默认 30000，范围 1000–120000。超时返回 `504 OPERATION_TIMEOUT` 和 `performed=unknown`，远端可能仍在执行，重试前先核对结果。
+
+连接失败后每分钟重试，也可点击「重新连接」。超时或重连不会自动重放工具调用。
 
 ### 扩展版本与更新
 
@@ -85,11 +120,11 @@ HTTP `/local` 始终指向当前服务端，不受扩展绑定影响。文件操
 
 ## 连接与目录配置
 
-扩展的「连接配置」管理 WebSocket 服务端连接及授权，`/mcp-servers` 管理外部 HTTP MCP 服务。普通与隐私环境分别保存身份、连接和凭据；各最多 32 条连接，每条最多 64 个目录（含 `startup`）。
+在扩展「连接配置」填写别名和 WebSocket 地址，配对后开启连接。远程操作和桌面权限在扩展设置，目录权限在服务端设置。扩展直连的 HTTP MCP 工具见 [MCP 知识](./Page-Agent-05-知识系统.md#mcp-知识)。
 
-在「连接配置」新增连接，填写别名和 WebSocket 地址，先配对，再开启连接并授权。多个服务端需分别配置，同机部署时使用不同状态目录和端口。目标离线时，任务不会转交其他连接。
+普通与隐私环境分别保存身份和凭据，各最多 32 条连接。同机部署多个服务端时，分别指定端口和状态目录。目标离线时不切换连接。
 
-连接别名在当前普通／隐私环境内唯一，目录别名在连接内唯一，均不区分大小写。别名仅供显示；调用使用查询返回的连接 ID（`connectionId`）、目录 ID（`workspaceId`）或完整链接。
+连接别名在当前环境内唯一，目录别名在服务端内唯一，均不区分大小写。调用使用 `connectionId`、`workspaceId` 或返回的完整链接。
 
 同一环境中，每个服务端只配置一条连接，多个目录共用该连接。首次配对绑定 `serverId`，自动连接时身份不符会拒绝连接。首次连接、凭据失效或更换服务端，统一使用「配对」输入目标服务端密码；成功后更新凭据及绑定，无需先撤销旧配对。修改 URL 会断开并清除本机凭据，保存后重新配对即可。
 
@@ -99,16 +134,17 @@ HTTP `/local` 始终指向当前服务端，不受扩展绑定影响。文件操
 
 密钥丢失、凭据失效、修改服务端地址或重置客户端身份时，连接开关保持原状态，界面提示重新配对。配对成功后，开关开启则自动连接；关闭则只保存凭据并断开临时配对连接，不同步目录或自动重连。
 
-目录的读取、写入、命令执行权限相互独立且默认关闭；桌面权限也默认关闭，按连接单独开启。
+在服务端 `/config → 连接配置 → 目录管理` 按客户端授予读取、写入和执行权限。每台服务端最多 64 个目录（含 `startup`）。扩展连接后自动同步，只读显示目录权限；桌面权限默认关闭，需在扩展中按连接开启。
 
 | 条目 | 路径与别名 | 可修改内容 |
 | --- | --- | --- |
-| 启动目录 `startup` | 别名固定为“工作目录”；路径为服务进程启动时的真实工作目录 | 只可修改权限，不能删除 |
-| 自定义目录 | 服务端的绝对路径，默认别名取目录名 | 别名、路径、权限；删除配置不删除文件 |
+| `startup` | 别名固定为「工作目录」，指向服务启动目录，Docker 默认 `/app` | HTTP 固定全权限；扩展默认无权限，可单独授权 |
+| [内置目录](#内置目录) | 由清单指定 | 仅可为清单未指定的扩展授权 |
+| 页面添加的目录 | 服务端绝对路径和别名 | 可修改路径、别名及授权。HTTP 默认全权限，扩展默认无权限。删除配置不删除文件 |
 
-自定义目录填写服务端的绝对路径，不展开 `~` 或环境变量。目录必须存在，且不能与其他自定义目录指向同一实际位置。离线可保存配置，连接后确认目录有效并授权才能执行。
+添加目录或扩大授权前，确认目录存在、实际路径不重复。容器中先挂载宿主机目录。路径不展开 `~` 或环境变量。
 
-目录路径或实际位置变化会清除该目录的授权并取消相关请求，确认新路径后须单独重新授权。
+配置路径或实际路径变化后需重新授权。页面添加的目录需先清除旧授权，再保存新路径；这类目录缺少 HTTP 授权记录时，服务启动后会补齐默认授权。
 
 | 操作 | 所需目录权限 | 额外条件 |
 | --- | --- | --- |
@@ -125,7 +161,25 @@ HTTP `/local` 始终指向当前服务端，不受扩展绑定影响。文件操
 
 父目录授权覆盖其子目录，关闭子目录记录不能收回父目录权限。Bash 按服务端进程权限执行，不受文件读写开关限制；桌面授权作用于整个登录桌面。
 
-连接、目录及授权只能在扩展配置页修改，Agent 和应用不能自行授权。重置客户端 ID 会断开当前环境的全部连接并清除本机凭据，目录配置保留，连接需重新配对。
+重置客户端 ID 会断开当前环境的全部连接并清除本机凭据。请重新配对并为新 ID 授权。页面授权保存在 `<state-dir>/directory-grants.json`，重启后保留。
+
+### 内置目录
+
+用 `--directories-file <file>` 或 `PAGE_AGENT_DIRECTORIES_FILE` 指定外部清单，命令行优先。未指定时使用随包清单，默认为空。自行打包时可在 `mcp-server/builtin-directories.json` 中预设目录。
+
+例如，仅允许 HTTP 操作者读取指定目录：
+
+```json
+{
+  "version": 1,
+  "directories": [{
+    "id": "service-data", "alias": "服务数据", "path": "/data/service",
+    "grants": [{ "clientId": "http:operator", "permissions": { "read": true, "write": false, "execute": false } }]
+  }]
+}
+```
+
+目录 ID 必须唯一。`grants` 按 `clientId` 授权，扩展使用配对 ID，三项权限均填布尔值。**省略 `grants` 表示 HTTP 全权限，`[]` 表示无预设授权。** 修改或移除清单条目后重启生效，不删除磁盘文件。
 
 ## 本地文件、命令与桌面
 
@@ -157,13 +211,7 @@ Bash 的启动目录固定为该目录，执行需要服务端安装 Bash；Bash
 
 桌面操作通过 `/local/connections/{connectionId}/desktop/{operation}` 调用，作用于 **MCP Server 所在机器的桌面**。macOS 和 Windows 支持下列桌面操作，Linux 支持 X11 截图。
 
-鼠标、模板匹配及部分键盘和截图功能需要可选依赖 `robotjs@0.9.1`。在服务端文件所在目录安装：
-
-```bash
-npm install --no-save --ignore-scripts robotjs@0.9.1
-```
-
-`--ignore-scripts` 禁止安装时回退到本地编译。使用单文件发布包时，依赖需保留在 `.cjs` 所在目录的 `node_modules` 中。
+Windows 和 macOS（x64、arm64）的 `robotjs@0.9.1` 随服务端 ZIP 提供，解压时保留 `mcp-server/node_modules/`。
 
 `GET /local/connections/{connectionId}` 返回平台、动作列表和系统权限要求。动作列表依据平台及可选依赖生成，不保证系统权限或原生模块可用。
 
@@ -183,7 +231,7 @@ npm install --no-save --ignore-scripts robotjs@0.9.1
 | `/local/connections/{connectionId}/desktop/application` | `open` + `application/args`；`close` + `pid`；`print` + `pid` | 支持范围见平台表；PID 从窗口列表获取 |
 | `/local/connections/{connectionId}/desktop/window` | `list/activate/bounds/move/resize` | 窗口列表最多 200 个；后续动作要求 PID 下精确标题唯一，按 OPTIONS 取得平台支持的参数 |
 
-`keyboard type` 默认 `mode: "paste"`，通过剪贴板粘贴 Unicode 文本，**会覆盖当前剪贴板文本**。安装 robotjs 后可选 `mode: "keys"` 逐字输入，`intervalMs` 默认 50，总预计时长限 30 秒。输入是否生效取决于当前焦点、键盘布局和应用。
+输入前确认窗口焦点和键盘布局。`keyboard type` 默认用 `mode: "paste"` 粘贴 Unicode 文本，**会覆盖剪贴板文本**。使用 robotjs 时可选 `mode: "keys"` 逐字输入，`intervalMs` 默认 50，预计总时长不得超过 30 秒。
 
 截图参数：
 
@@ -366,13 +414,10 @@ HTTP 令牌与配对密码独立生成：优先使用显式配置，否则复用
 
 ### Docker Compose
 
-Docker 文件和部署说明统一位于 `docker/`。开发时在工作区根目录操作，发布后在 release 解压根目录操作。
+在源码根目录或对应 ZIP 的解压根目录操作，无需在宿主机安装 Node.js：
 
-- 首次构建：`./docker/build.sh all`。
-- 日常更新：`./docker/build.sh app`。
-- 两种目录使用相同命令，宿主机无需安装 Node.js，也无需先生成发布包。
-
-镜像分层、首次配对、HTTPS、环境变量、更新与数据保留方式见 [Docker、同步和备份](../docker/README.md)。容器同时运行 MCP Server、Chromium 和扩展，支持启动自动同步；各环境均可手动同步和备份。
+1. [纯服务端](../docker/mcp-server/README.md)：执行 `./docker/mcp-server/build.sh`。
+2. [带浏览器部署](../docker/README.md)：在服务端镜像就绪后执行 `./docker/build.sh`。仅更新扩展时只需这一步。
 
 ## 配对与 WebSocket 会话
 
@@ -394,7 +439,7 @@ node mcp-server/index.js auth set-password
 
 更换数据目录后出现 `SERVER_ID_CHANGED`，表示当前服务端身份与扩展保存的绑定不一致。在「连接配置」选择原连接，打开「配对」并输入新服务端密码即可更新绑定。
 
-配对到不同服务端时，仅重置这条连接的授权：保留连接开关、连接 ID、目录 ID、别名和配置路径，清除旧目录确认状态，关闭桌面和自定义目录权限；工作目录恢复默认只读。配对成功后按开关状态自动连接，并重新设置所需权限。原服务端上的配对记录不会被删除。
+更换服务端会保留连接 ID、开关和原服务端的配对记录，但关闭桌面权限、清除目录缓存。连接后按新服务端授权同步目录，工作目录也需授权。
 
 如果只是迁移目录并希望继续使用原身份与配对，按下方「服务端认证状态迁移」恢复原 `auth.json`，无需重新配对。
 
@@ -441,6 +486,8 @@ HTTP 认证只响应匹配的代理认证挑战；`/system-settings` 响应不�
 --http-host <host>     HTTP 绑定地址
 --server-name <name>   服务端显示名称，默认 hostname
 --state-dir <directory>  认证、审计与状态数据目录，默认工作目录下的 ./data
+--http-mcp-servers-file <file>  内置 HTTP MCP 客户端清单
+--directories-file <file>  内置目录清单
 --password <password>  设置或重置配对密码；首次启动省略时自动生成，后续省略时复用
 --audit-command-content hash|plain  命令审计内容，默认 plain
 ```
@@ -452,17 +499,20 @@ HTTP 认证只响应匹配的代理认证挑战；`/system-settings` 响应不�
 | 接口 | 用途 |
 | --- | --- |
 | `POST /mcp` | MCP 工具与资源访问 |
+| `GET /mcp` | 在已初始化的会话中通过 SSE [订阅平台消息](./Page-Agent-15-平台消息插件.md#标准-mcp-订阅) |
 | `DELETE /mcp` | 结束 MCP 会话并取消进行中的请求 |
-| `GET /mcp/clients` | 查询已连接扩展的客户端 ID |
+| `GET /mcp/clients` | 按 `type` 区分在线扩展和已配置的 HTTP MCP 客户端 |
 | `GET /healthz` | 检查服务是否存活，不代表扩展或审计已就绪 |
 
-除 `GET /healthz` 和 `OPTIONS` 预检外均需 `Authorization: Bearer <HTTP令牌>`，令牌来自显式配置或启动时自动生成的值。MCP 使用 Streamable HTTP，支持协议版本 `2025-11-25` 和 `2025-06-18`，提供 JSON 响应，不提供 SSE 或资源变更推送。
+访问 `/mcp` 和 `/mcp/clients` 需设置 `Authorization: Bearer <HTTP令牌>`。`GET /healthz` 和 HTTP `OPTIONS` 预检无需令牌。协议版本可选 `2025-11-25` 或 `2025-06-18`。
 
-`POST /mcp` 的请求体最多 2 MiB，需设置 `Content-Type: application/json`，且 `Accept` 同时包含 `application/json` 和 `text/event-stream`。客户端先完成 `initialize` 与 `notifications/initialized`，后续请求携带返回的 `Mcp-Session-Id`；若携带 `MCP-Protocol-Version`，须与会话协商版本一致。
+`POST /mcp` 请求体最多 32 MiB，使用 `Content-Type: application/json` 和 `Accept: application/json, text/event-stream`，工具调用返回 JSON。
+
+先发送 `initialize`，再用返回的 `Mcp-Session-Id` 发送 `notifications/initialized` 和后续请求。若指定 `MCP-Protocol-Version`，须与协商版本一致。
 
 本地能力无需客户端 ID。扩展请求可通过 `/clients/{clientId}/arp` 指定目标，也可使用 URL 参数 `mcpClientId`、请求头 `X-Page-Agent-MCP-Client-Id` 或工具参数 `mcpClientId`。各处 ID 必须一致；会话绑定后不能更换目标，多客户端调用使用未绑定会话。
 
-HTTP 和 WebSocket 转发到扩展的请求可读取资源、操作页面／浏览器及使用当前服务端已授权的本地能力；不能创建、修改或启动 Flow、流程组、脚本、对话、定时任务或应用动作，也不能转发到其他服务端执行本地操作。
+转发请求受目标扩展的连接权限限制。对话由扩展助手执行，本地操作只使用当前服务端已授权的目录和桌面。
 
 服务最多支持 64 个 HTTP 会话；无活动请求且空闲 30 分钟后会话过期。每会话最多 8 个并发调用，全服务最多 32 个，超限返回 429。会话过期或服务重启后需重新连接。
 
@@ -470,9 +520,35 @@ HTTP 和 WebSocket 转发到扩展的请求可读取资源、操作页面／浏�
 
 CORS 默认允许回环和扩展来源，可用 `PAGE_AGENT_HTTP_CORS_ORIGINS` 追加逗号分隔的来源。
 
+## ACP 接入
+
+ACP 客户端通过 stdio 桥接与已配对扩展中的助手对话。保持扩展在线，开启远程读取、写入和执行权限；取消任务还需删除权限。
+
+### 配置 ACP 客户端
+
+在客户端机器上安装 Node.js ≥22.16.0。从服务端 `/config → 连接配置 → ACP` 复制环境变量示例，在「运行状态 → 客户端」查找目标扩展 ID。
+
+| 配置 | 值 |
+| --- | --- |
+| 协议 | ACP v1（stdio），模型 ID 填 `page-agent` |
+| 可执行程序 | `node` |
+| 参数 | 服务端包中 `mcp-server/page-agent-acp-bridge.cjs` 的绝对路径；源码使用 `mcp-server/acp-bridge.js` |
+| 环境变量 `PAGE_AGENT_ACP_SERVER_URL` | `http://127.0.0.1:9998/mcp?mcpClientId=<扩展客户端ID>` |
+| 环境变量 `PAGE_AGENT_HTTP_BEARER_TOKEN` | 服务端 HTTP 令牌原值，不带 `Bearer ` 前缀 |
+
+`--server-url` 优先于环境变量，默认地址为 `http://127.0.0.1:9998/mcp`。收到 `TARGET_REQUIRED` 时，检查地址中的 `mcpClientId`。
+
+### 使用说明
+
+1. `initialize` 后调用 `session/new`，传入绝对路径 `cwd` 和 `mcpServers: []`。**首条消息会把 `cwd` 发给模型**，不授予目录权限。
+2. 用同一 `sessionId` 调用 `session/prompt` 连续发送文本、文本资源或链接。`session/update` 返回文本、进度和工具状态。
+3. 用 `session/cancel` 取消任务。桥接正常退出时也会请求取消。中断后可在 Page Agent 查看 `acp_…` 话题，重启桥接不能恢复 ACP 会话。
+
+桥接使用 Page Agent 选定的助手、模型和权限，不加载客户端 MCP 服务器，不操作客户端文件或终端。不接受图片或音频输入，不传输网页画面、截图或计划面板，也不支持执行中提问或逐工具审批。
+
 ## 环境与磁盘
 
-HTTP 直接调用使用 `/local/environment`、`/local/disk`；下表为扩展内路径：
+HTTP 调用见[服务端本地能力](#服务端本地能力)。扩展内使用以下路径：
 
 | ARP 路径（GET） | 返回内容 |
 | --- | --- |
@@ -522,19 +598,21 @@ Bash 非零退出视为失败，保留退出码及输出。失败、超时或取
 
 审计保存在 `<state-dir>/audit/`，记录认证、配对、客户端身份，以及实际权限变更和操作执行。连接建立、就绪和断开属于运行时连接日志；旧版落盘的断开记录保留在原文件中，不再混入页面审计列表。握手、重复提交同一版权限、协议心跳和配置状态轮询不单独记录。文件、命令、桌面、邮件、环境查询和转发请求均依赖审计可用。
 
-执行审计记录执行前的意图和最终结果，通过会话和请求 ID 关联。Bash 命令默认明文记录一次，包含命令中的路径和参数；使用 `--audit-command-content hash` 仅记录摘要。其他本地操作只记录参数的 SHA-256 摘要和字节数，文件路径和转发 URI 也仅记录摘要；文件正文、搜索词、键盘和剪贴板输入、操作返回内容、邮件内容和认证凭据不明文写入。
+按会话和请求 ID 关联执行意图与结果。Bash 命令默认明文记录，含路径和参数；用 `--audit-command-content hash` 改为只记摘要。其他本地操作参数、文件路径和转发 URI 只记摘要。
+
+保存目录配置会记录路径、别名和客户端权限，请限制审计文件的访问权限。
 
 配置同步和备份记录发起者（客户端、HTTP 操作者或自动任务）、目标客户端、备份桶、同步版本、备份版本及结果；重试记录本次发起者。操作结果的 `audit.recorded` 表示最终审计是否持久化。
 
 文件按 UTC 日期或 10 MiB 轮转，关闭文件最多保留 30 天，总量最多 100 MiB。
 
-审计不可用时拒绝新执行和授权扩大，撤权与停止仍生效。操作完成后审计写入失败，会保留实际结果并标记审计失败；恢复后不重放旧请求。
+审计不可用时，不能执行新操作、修改目录或 HTTP MCP 授权、撤销配对。恢复后需重新提交，旧请求不会自动重放。
 
 清空连接日志不删除审计文件；审计文件不提供防篡改保证。
 
 ## Linux 与远程部署
 
-Linux 支持文件、Bash、环境和磁盘查询，不支持桌面操作。使用普通账号运行，在进程管理工具中固定工作目录、Node 路径和 HTTP Bearer；需要单独保存状态时指定 `--state-dir`。
+Linux 可操作文件、执行 Bash、查询环境与磁盘。[桌面操作](#桌面操作)仅限 X11 截图。用普通账号运行，固定工作目录、Node 路径和 HTTP 令牌；另存状态时指定 `--state-dir`。
 
 远程接入使用 WSS／HTTPS，内部端口监听回环地址。反向代理需转发 WebSocket Upgrade、Origin、Authorization 和 MCP 会话头。
 
@@ -542,13 +620,19 @@ Linux 支持文件、Bash、环境和磁盘查询，不支持桌面操作。使�
 
 ### 服务端认证状态迁移
 
-迁移服务端身份、配对和 HTTP 令牌时，先停止服务，将完整的 `auth.json` 复制到新状态目录，再指定该目录启动：
+停止服务，将 `auth.json` 完整复制到新状态目录。按需复制以下文件：
+
+- `http-mcp-clients.json`：HTTP MCP 连接、凭据和扩展授权。
+- `directory-grants.json`：目录及页面授权。路径变化后在 `/config` 重新授权。
+- 外部客户端和目录清单：迁移后重新指定文件路径。
+
+在服务端解压目录启动：
 
 ```bash
-node page-agent-mcp-server.cjs --state-dir /srv/page-agent-state
+node mcp-server/page-agent-mcp-server.cjs --state-dir /srv/page-agent-state
 ```
 
-启动时不要附加 `--password`，该参数会重置密码并撤销全部配对。状态目录默认是 `./data/`，可用 `--state-dir .` 指定启动工作目录；状态文件需手动迁移。文件操作的默认工作目录由启动时的当前工作目录决定。
+状态目录默认是 `./data/`，`--state-dir .` 指向启动目录。**不要附加 `--password`，否则会重置密码并撤销全部配对。**
 
 续用原配对还需保留原浏览器中的身份与凭据，并保持连接 URL 不变。修改 URL 或导入连接备份后需重新配对。
 
@@ -556,8 +640,8 @@ HTTP Bearer 随 `auth.json` 迁移，客户端可继续使用原令牌；新部�
 
 ### 扩展连接备份
 
-连接备份包含地址、别名、服务端身份、远程操作权限、目录授权和引用，不含配对凭据、客户端身份或运行会话。邮件仅备份账号引用，见[邮件备份](./Page-Agent-12-邮件通知.md#配置备份与恢复)。
+备份包含连接地址、别名、服务端身份、远程操作权限和目录缓存，不含配对凭据、客户端身份或会话。[邮件通知](./Page-Agent-12-邮件通知.md#配置备份与恢复)仅保存账号引用。
 
-导入连接（含覆盖）均禁用并清除本机凭据，需重新配对。目录权限须与服务端实际路径核对；缺少有效路径记录或路径变化时需重新授权。应用附带的连接遵循相同规则。
+导入、覆盖或随应用导入的连接均会停用并清除本机凭据。重新配对并开启连接后，从服务端同步目录权限；备份中的目录 ID 仅用于引用，不授予访问权。
 
 一并导入的流程、邮件及任务会自动更新连接和目录引用；别名冲突需在预览中解决。无法确认目标时，需重新选择连接与目录。导入不恢复未完成请求。

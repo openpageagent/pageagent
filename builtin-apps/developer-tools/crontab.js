@@ -87,7 +87,7 @@ export function createCrontabView(container, { request, permitted }) {
     version++; clearTimeout(timer); pending = false; output.value = ''; $('cron-copy').disabled = true;
     $('cron-live-status').textContent = '';
     if (!active || closed || !input.value.trim()) return;
-    if (!permitted()) { output.value = '请在应用权限中开启 SDK 和工具权限。'; return; }
+    if (!permitted()) return;
     timer = setTimeout(() => { pending = true; void calculate(); }, delay);
   }
   async function calculate() {
@@ -102,8 +102,8 @@ export function createCrontabView(container, { request, permitted }) {
       if (!isCurrent()) return;
       if (/L/i.test(expression)) lines.push('使用 L 前，请确认目标运行环境支持。', '');
       if (expression.split(/\s+/).length === 6) lines.push('此表达式包含秒，请确认目标运行环境支持。', '');
-      lines.push(description.value, '', '最近10次执行时间');
       const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      lines.push(description.value, '', '最近 10 次执行时间（' + zone + '）');
       const response = await request('POST', uris.next, { input: expression, options: { count: 10, zone, start: new Date().toISOString() } });
       if (!isCurrent()) return;
       const format = new Intl.DateTimeFormat('sv-SE', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
@@ -111,14 +111,18 @@ export function createCrontabView(container, { request, permitted }) {
       if (!response.value.length) lines.push('没有后续执行时间');
       output.value = lines.join('\n'); $('cron-copy').disabled = false; $('cron-live-status').textContent = '已更新执行时间';
     } catch (error) {
-      if (isCurrent()) { output.value = [...lines, error.message].join('\n'); $('cron-copy').disabled = !lines.length; $('cron-live-status').textContent = '表达式计算失败'; }
+      if (isCurrent()) { output.value = [...lines, error.message].join('\n'); $('cron-copy').disabled = true; $('cron-live-status').textContent = '表达式计算失败'; }
     } finally {
       running = false;
       if (pending && active && !closed) void calculate();
     }
   }
 
-  $('cron-examples').append(table(['例子', '描述'], examples));
+  $('cron-examples').append(table(['例子', '描述'], examples.map(([expression, description]) => {
+    const apply = document.createElement('button'); apply.type = 'button'; apply.textContent = expression;
+    apply.addEventListener('click', () => { input.value = expression; input.focus(); changed(0); });
+    return [apply, description];
+  })));
   $('cron-symbols').append(table(['特殊符号', '描述'], [
     ['*', '匹配当前字段内的所有值。例如分字段为 * 时，每分钟执行。'],
     [',', '指定多个值。例如 0 3,6 * * * 表示每天 03:00 和 06:00。'],

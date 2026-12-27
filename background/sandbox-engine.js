@@ -31,7 +31,7 @@
         return chrome.offscreen.createDocument({
           url: OFFSCREEN_URL,
           reasons: ['IFRAME_SCRIPTING', 'WORKERS'],
-          justification: '托管脚本沙箱及可终止的本地离线工具 Worker',
+          justification: '托管脚本沙箱及可终止的内置工具 Worker',
         }).catch(function (err) {
           // 并发创建时可能报 already exists，容忍
           if (!/single offscreen document|already exists/i.test(err.message || '')) throw err;

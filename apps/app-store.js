@@ -211,12 +211,25 @@
       emitted(appId, 'published', 'published', result.meta.revision, result.generation);
       return result.meta;
     }
-    async function permissions(appId, expectedGeneration, input) {
+    async function permissions(appId, expectedGeneration, input, expectedRevision) {
       var result = await tx(['app_meta', 'app_permissions'], 'readwrite', function (t) {
         t.get('app_meta', appId, function (meta) {
           required(meta);
+          if (expectedRevision !== undefined) { assertEditable(meta); match(meta.revision, expectedRevision); }
           t.get('app_permissions', appId, function (p) {
             if (p.generation !== expectedGeneration) throw C.error('AUTHORIZATION_CHANGED', '权限已变化，请重新读取后操作');
+            if (expectedRevision !== undefined) {
+              if (input.granted && !p.enabled) throw C.error('PERMISSION_DENIED', '用户已关闭 SDK 调用，请在应用权限设置中确认');
+              var resources = p.resources || [], resource = input.resource;
+              if (resources.includes(resource) === input.granted) return t.result(null);
+              input = { resources: input.granted ? resources.concat(resource) : resources.filter(function (name) { return name !== resource; }) };
+            }
+            var defaults = meta.__builtin && meta.__builtinDefaultPermissions;
+            if (defaults && (input.enabled === true && !defaults.enabled
+                || Array.isArray(input.generationScope) && input.generationScope.some(function (name) { return !defaults.generationScope.includes(name); })
+                || Array.isArray(defaults.resources) && Array.isArray(input.resources) && input.resources.some(function (name) { return !defaults.resources.includes(name); }))) {
+              throw C.error('SCHEMA_VALIDATION_FAILED', '内置应用权限不能超出随包声明');
+            }
             if (input.enabled !== undefined && p.enabled !== (input.enabled === true)) { p.enabled = input.enabled === true; p.channelGeneration = (p.channelGeneration || 1) + 1; }
             if (input.generationScope !== undefined) {
               if (!Array.isArray(input.generationScope) || input.generationScope.some(function (key) { return C.CAPABILITIES.indexOf(key) === -1; })) throw C.error('SCHEMA_VALIDATION_FAILED', '无效的生成范围');
@@ -233,7 +246,7 @@
           });
         });
       });
-      emitted(appId, 'permissions', null, null, result.generation);
+      if (result) emitted(appId, 'permissions', null, null, result.generation);
       return result;
     }
     async function remove(appId, expected) {

@@ -102,7 +102,30 @@
     }
   }
 
-  function parseJson(event) {
+  async function* responseEvents(opened, diagnostic) {
+    var response = opened.response;
+    var contentType = diagnostic && response.headers && response.headers.get && response.headers.get('content-type');
+    if (diagnostic && /^application\/(?:[\w.-]+\+)?json\b/i.test(contentType || '')) {
+      diagnostic.responseMode = 'json';
+      yield { plain: true, data: await response.text() };
+      return;
+    }
+    if (diagnostic) diagnostic.responseMode = 'sse';
+    yield* iterate(response.body, opened.signal);
+  }
+
+  function parseJson(event, diagnostic) {
+    if (diagnostic) {
+      var parsed;
+      try { parsed = JSON.parse(event.data); } catch (_) {}
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        if (event.plain && !event.data.trim()) diagnostic.noResponse = true;
+        else diagnostic.invalidEnvelope = true;
+        throw new Error('Invalid summary provider response envelope');
+      }
+      diagnostic.received = true;
+      return parsed;
+    }
     try { return utilities.parseJsonWithRepair(event && event.data || ''); }
     catch (error) {
       throw new Error('Could not parse provider SSE event ' + String(event && event.event || 'message')
@@ -113,6 +136,7 @@
   return Object.freeze({
     API_VERSION: API_VERSION,
     iterate: iterate,
+    responseEvents: responseEvents,
     parseJson: parseJson,
   });
 });

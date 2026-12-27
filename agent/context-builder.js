@@ -8,16 +8,20 @@
     capability: require('./capability-policy'),
     arp: require('../resources/protocol'),
     summary: require('./conversation-summary'),
+    offloadedDetails: require('./offloaded-conversation-details'),
     projection: require('./tool-result-projection'),
     providerUtilities: require('./providers/provider-utils'),
+    modelSettings: require('../settings/model-settings'),
     materializer: require('../background/conversation-journal-materializer'),
   } : {
     prompt: root.AgentPrompt,
     capability: root.CapabilityPolicy,
     arp: root.AgentResourceProtocol,
     summary: root.ConversationSummary,
+    offloadedDetails: root.AgentOffloadedConversationDetails,
     projection: root.AgentToolResultProjection,
     providerUtilities: root.BrowserProviderUtilities,
+    modelSettings: root.ModelSettings,
     materializer: root.ConversationJournalMaterializer,
   };
   if (commonJs) {
@@ -30,12 +34,13 @@
   'use strict';
 
   var API_VERSION = 1;
-  var HIGH_WATER_RATIO = 0.85;
+  var HIGH_WATER_RATIO = 0.90;
+  var EFFECTIVE_WINDOW_RATIO = 0.95;
+  var MAX_SUMMARY_PASSES = 8;
   var LOW_WATER_RATIO = 0.65;
   var OVERFLOW_LOW_WATER_RATIO = 0.60;
   var SAFETY_RATIO = 0.02;
   var MIN_SAFETY_TOKENS = 512;
-  var OUTPUT_RATIO = 0.20;
   var DEFAULT_CONTEXT_WINDOW = 1000000;
   var DEFAULT_OUTPUT_TOKENS = 4096;
   var PROVIDER_ENVELOPE_TOKENS = 128;
@@ -74,8 +79,16 @@
     seen.pop();
     return count;
   }
-  function defaultEstimate(value) {
-    return Math.max(1, Math.ceil(stableStringify(value).length / 4) + imageCount(value) * IMAGE_TOKENS);
+  function defaultEstimate(value, bucket, segments) {
+    var bytes = new TextEncoder().encode(JSON.stringify(value)).length;
+    var images = bucket === 'summarySource' ? 0 : imageCount(value);
+    if (segments) {
+      segments.bytes += bytes - (segments.bytes ? 1 : 0);
+      segments.images += images;
+      bytes = segments.bytes;
+      images = segments.images;
+    }
+    return Math.max(1, Math.ceil(bytes / 4) + images * IMAGE_TOKENS);
   }
   function hex(bytes) { return Array.prototype.map.call(bytes, function (value) { return value.toString(16).padStart(2, '0'); }).join(''); }
   async function sha256(value, cryptoApi) {
@@ -104,7 +117,7 @@
       model: text(model.resolvedSummaryModel),
       modelOverride: text(model.resolvedSummaryModel),
       system: deps.summary.SUMMARY_SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: JSON.stringify(clone(input.source || {})) }],
+      messages: [{ role: 'user', content: JSON.stringify(input.source || {}) }],
       tools: [],
       responseFormat: {
         type: 'json_schema', name: 'conversation_summary',
@@ -133,21 +146,30 @@
     };
   }
 
-  function buildAtomicUnits(events, input) {
+  function buildAtomicUnits(events, input, offloaded) {
     input = input || {};
+    offloaded = offloaded || { automatic: new Set(), selected: new Set(), decisions: new Map() };
     events = (Array.isArray(events) ? events : []).slice().sort(function (a, b) { return a.sequence - b.sequence; });
     var plannedByRequest = Object.create(null);
-    var plannedByCall = Object.create(null);
     var terminalByCall = Object.create(null);
     var interactionResolution = Object.create(null);
     events.forEach(function (event) {
+      if (offloaded.decisions && event.type === 'model_request_started') {
+        var state = event.payload && event.payload.promptState;
+        if (state && Array.isArray(state.toolOffloads)) state.toolOffloads.forEach(function (decision) {
+          if (decision && Number.isSafeInteger(decision.sequence) && decision.sequence < event.sequence
+              && (decision.auto && decision.auto.version === 1 || decision.legacy === true)) offloaded.decisions.set(decision.sequence, decision);
+        });
+      }
       if (event.type === 'tool_call_planned') {
         var requestKey = text(event.modelRequestId);
         if (!plannedByRequest[requestKey]) plannedByRequest[requestKey] = [];
         plannedByRequest[requestKey].push(event);
-        plannedByCall[event.toolCallId] = event;
       }
-      if (terminalToolEvent(event.type)) terminalByCall[event.toolCallId] = event;
+      if (terminalToolEvent(event.type)) {
+        if (!terminalByCall[event.toolCallId]) terminalByCall[event.toolCallId] = [];
+        terminalByCall[event.toolCallId].push(event);
+      }
       if (event.type === 'interaction_resolved') interactionResolution[event.interactionId] = event;
     });
     Object.keys(plannedByRequest).forEach(function (key) {
@@ -215,7 +237,7 @@
         var inFlight = false;
         for (var index = 0; index < count; index += 1) {
           var plannedEvent = planned[index];
-          var call = normalizedCall(rawCalls[index], plannedEvent, index);
+          var call = deps.projection.projectGovernanceCall(normalizedCall(rawCalls[index], plannedEvent, index));
           if (!call.id && plannedEvent) call.id = plannedEvent.toolCallId;
           calls.push(call);
           if (plannedEvent) {
@@ -230,11 +252,18 @@
           calls: calls,
           providerReplay: clone(payload.providerReplay || { version: 1, apiStyle: 'journal', serviceId: '', model: '', blocks: [] }),
         });
+        if (Array.isArray(messages[0].providerReplay.blocks)) {
+          messages[0].providerReplay.blocks = messages[0].providerReplay.blocks.map(deps.projection.projectGovernanceCall);
+        }
         calls.forEach(function (call, index) {
-          var plannedEvent = planned[index] || plannedByCall[call.id];
+          var plannedEvent = planned[index];
           var canonicalId = plannedEvent && plannedEvent.toolCallId || call.id;
           call.id = canonicalId;
-          var result = terminalByCall[canonicalId];
+          var result = (terminalByCall[canonicalId] || []).find(function (candidate) {
+            return !consumed[candidate.sequence] && candidate.sequence > event.sequence
+              && (!candidate.modelRequestId || candidate.modelRequestId === event.modelRequestId)
+              && (!candidate.generationId || candidate.generationId === event.generationId);
+          });
           if (!result) {
             atomicComplete = false;
             inFlight = events.some(function (candidate) {
@@ -245,14 +274,18 @@
           consumed[result.sequence] = true;
           sourceEvents.push(result);
           endSequence = Math.max(endSequence, result.sequence);
-          messages.push({
+          var toolMessage = {
             role: 'tool',
             toolCallId: canonicalId,
-            resourceCall: { name: call.name, arguments: clone(call.arguments || {}) },
-            content: deps.projection.projectEventContent(result, {
-              name: call.name, arguments: clone(call.arguments || {}),
-            }),
-          });
+            resourceCall: { name: call.name, arguments: call.arguments },
+            content: deps.projection.projectEventContent(result, call, offloaded),
+          };
+          var target = result.payload && (result.payload.routeTemplate || result.payload.canonicalUri);
+          if (offloaded.pending && result.sequence > offloaded.through && !offloaded.decisions.has(result.sequence)
+              && target !== deps.projection.OFFLOADED_DETAILS_URI && target !== deps.projection.OFFLOADS_URI) {
+            offloaded.pending.set(toolMessage, result);
+          }
+          messages.push(toolMessage);
         });
         units.push({
           kind: 'assistant_tool_group',
@@ -296,7 +329,7 @@
     return units;
   }
 
-  function compactMcpResult(message, mcpContent) {
+  function compactMcpResult(message, mcpContent, additions) {
     var call = message.resourceCall || {};
     var args = call.arguments || {};
     if (!/^(GET|OPTIONS)$/.test(call.name) || args.responseMode === 'full') return message.content;
@@ -306,6 +339,7 @@
     if (!toolDefinition && !/^\/knowledge(?:\/|$)/.test(uri)) return message.content;
     var content = message.content;
     if (!content || typeof content !== 'object' || Array.isArray(content) || content.ok === false) return content;
+    if (content.auto && content.detail && content.auto.version === 1) return content;
     var hasSharedContent = false;
     function visit(value, pointer, enabled) {
       if (!value || typeof value !== 'object') return;
@@ -329,6 +363,7 @@
             mcpContent.hasReferences = true;
           } else {
             mcpContent.seen.set(serialized, location);
+            if (additions) additions.push(serialized);
           }
           return;
         }
@@ -341,16 +376,19 @@
     return content;
   }
 
-  function compactToolProjection(messages, mcpContent) {
+  function compactToolProjection(messages, mcpContent, offset) {
     mcpContent = mcpContent || { seen: new Map(), hasReferences: false };
-    return messages.map(function (message) {
+    return messages.map(function (message, index) {
       if (message.role !== 'tool') return clone(message);
-      message = clone(message);
-      return {
+      var event = mcpContent.pending && mcpContent.pending.get(message);
+      var additions = event ? [] : null;
+      var output = {
         role: 'tool',
         toolCallId: message.toolCallId,
-        content: compactMcpResult(message, mcpContent),
+        content: compactMcpResult(clone(message), mcpContent, additions),
       };
+      if (event) mcpContent.results.push({ index: offset + index, event: event, source: message, additions: additions });
+      return output;
     });
   }
 
@@ -391,12 +429,18 @@
     var latchedPolicy = null;
     var latchedTools = null;
 
-    function estimate(value, bucket, service) {
-      var estimate = typeof tokenizer.estimate === 'function' ? Number(tokenizer.estimate(value, { bucket: bucket, service: service })) : defaultEstimate(value);
-      if (!Number.isFinite(estimate) || estimate < 0) estimate = defaultEstimate(value);
+    function rawEstimate(value, bucket, service) {
+      var estimate = typeof tokenizer.estimate === 'function' ? Number(tokenizer.estimate(value, { bucket: bucket, service: service })) : defaultEstimate(value, bucket);
+      if (!Number.isFinite(estimate) || estimate < 0) estimate = defaultEstimate(value, bucket);
+      return estimate;
+    }
+    function calibrated(raw, service) {
       var key = text(service && (service.id || service.serviceId)) + ':' + text(service && service.model);
       var factor = calibrations[key] || 1;
-      return Math.max(0, Math.ceil(estimate * factor));
+      return Math.max(0, Math.ceil(raw * factor));
+    }
+    function estimate(value, bucket, service) {
+      return calibrated(rawEstimate(value, bucket, service), service);
     }
     function recordUsageCalibration(input) {
       input = input || {};
@@ -404,7 +448,7 @@
       var actual = Number(input.actualInputTokens);
       if (!(estimated > 0) || !(actual > 0)) return null;
       var key = text(input.serviceId) + ':' + text(input.model);
-      var ratio = Math.max(0.75, Math.min(2.5, actual / estimated));
+      var ratio = Math.max(1, Math.min(2.5, actual / estimated));
       calibrations[key] = calibrations[key] ? calibrations[key] * 0.7 + ratio * 0.3 : ratio;
       return calibrations[key];
     }
@@ -433,14 +477,6 @@
           inputSchema: clone(definition.inputSchema || definition.schema || {}),
         };
       });
-    }
-    function flattenUnits(units, mcpContent) {
-      var messages = [];
-      // Rebuild from the retained raw results on each request. References never
-      // point across a summary checkpoint, and appending results keeps the prefix stable.
-      mcpContent = mcpContent || { seen: new Map(), hasReferences: false };
-      units.forEach(function (unit) { messages = messages.concat(compactToolProjection(unit.messages || [], mcpContent)); });
-      return messages;
     }
     function prependProfileGuidance(messages, profileGuidance) {
       var output = (Array.isArray(messages) ? messages : []).slice();
@@ -489,38 +525,123 @@
       if (!runtimeContext) return [];
       return [{ role: 'user', content: [{ type: 'text', text: runtimeContext }] }];
     }
-    function contextEpoch(checkpoint) {
-      return checkpoint && checkpoint.checkpointId
+    function contextEpoch(checkpoint, revision) {
+      var base = checkpoint && checkpoint.checkpointId
         ? 'checkpoint:' + text(checkpoint.checkpointId)
         : 'journal-root';
+      return revision ? base + ':offload:' + revision : base;
     }
     function latestPromptState(events) {
       for (var index = events.length - 1; index >= 0; index -= 1) {
         var event = events[index];
         if (!event || event.type !== 'model_request_started') continue;
         var state = event.payload && event.payload.promptState;
-        if (state && typeof state === 'object') return clone(state);
+        if (!state || state.schemaVersion !== 3) return null;
+        return Object.assign({}, state, { modelRequestId: event.modelRequestId, sequence: event.sequence });
       }
       return null;
     }
-    function budgetNumbers(input, service) {
-      var configuredWindow = Number(input.budgets && input.budgets.maxContextTokens) || DEFAULT_CONTEXT_WINDOW;
-      var providerWindow = Number(service && (service.contextWindow || service.maxContextTokens)) || configuredWindow;
-      var contextWindow = Math.max(1024, Math.min(configuredWindow, providerWindow));
-      var configuredOutput = Number(input.budgets && input.budgets.maxOutputTokens) || DEFAULT_OUTPUT_TOKENS;
-      var providerOutput = Number(service && service.maxOutputTokens) || configuredOutput;
-      var effectiveOutput = Math.max(1, Math.min(configuredOutput, providerOutput, Math.floor(contextWindow * OUTPUT_RATIO)));
-      var providerVariant = input.providerCacheVariant || {};
-      if (text(providerVariant.protocol || service && service.protocol).toLowerCase() === 'anthropic') {
-        effectiveOutput = Math.max(effectiveOutput, Math.floor(Number(providerVariant.anthropicMaxTokensFloor) || 0));
+    function measuredPrefix(events, previous, service) {
+      if (!previous || !previous.modelRequestId) return null;
+      var response = events.findLast(function (event) {
+        return event.type === 'model_response_completed' && event.modelRequestId === previous.modelRequestId;
+      });
+      var payload = response && response.payload || {};
+      var meta = payload.rawMeta || {};
+      var usage = payload.usage;
+      if (!usage || usage.estimated === true || meta.serviceId !== (service.id || service.serviceId)
+          || meta.requestedModel !== service.model || meta.apiStyle !== (service.protocol || service.apiStyle)) return null;
+      var measured = Number(usage.inputTokens) + Number(usage.cacheReadTokens || 0) + Number(usage.cacheWriteTokens || 0);
+      if (!Number.isSafeInteger(measured) || measured <= 0) return null;
+      return {
+        modelRequestId: previous.modelRequestId,
+        messageCount: previous.messageCount,
+        measuredInputTokens: measured,
+        addedTokens: 0,
+      };
+    }
+    function budgetMessages(input, messages, mcpContent, budget) {
+      var prefix = budget.prefix;
+      var start = prefix ? prefix.messageCount : 0;
+      if (!mcpContent.results.length) {
+        if (prefix && start < messages.length) prefix.addedTokens = estimate(messages.slice(start), 'messages', input.service);
+        return estimate(messages, 'messages', input.service);
       }
-      var safety = Math.max(MIN_SAFETY_TOKENS, Math.floor(contextWindow * SAFETY_RATIO));
+      var prefixEstimate = start ? estimate(messages.slice(0, start), 'messages', input.service) : 0;
+      var used = prefix ? prefix.measuredInputTokens : budget.fixedTokens;
+      var segments = { bytes: 0, images: 0 };
+      var added = 0;
+      var rebuildReferences = false;
+      function countBefore(end) {
+        if (end <= start) return;
+        var segment = messages.slice(start, end);
+        if (typeof tokenizer.estimate === 'function') added += estimate(segment, 'messages', input.service);
+        else added = calibrated(defaultEstimate(segment, 'messages', segments), input.service);
+        start = end;
+      }
+      function resultTokens(content) { return estimate(content, 'toolResult', input.service); }
+      mcpContent.results.forEach(function (entry, index, entries) {
+        var position = entry.index + budget.shift;
+        countBefore(position);
+        var message = messages[position];
+        if (rebuildReferences && message.content && message.content.contextResultId === message.toolCallId) {
+          entry.additions = [];
+          message.content = compactMcpResult(clone(entry.source), mcpContent, entry.additions);
+        }
+        var remaining = Math.max(0, budget.capacity - used - added);
+        var selected = deps.projection.automaticOffload(entry.event, entry.source, message.content,
+          budget.capacity, remaining, resultTokens, budget.canQuery);
+        var sequence = entry.event.sequence;
+        input.toolDecisions.set(sequence, selected && selected.decision);
+        if (!selected) return;
+        message.content = entry.source.content = selected.content;
+        budget.scope.automatic.add(sequence);
+        budget.scope.candidates.delete(sequence);
+        if (!entry.additions.length) return;
+        if (!rebuildReferences) {
+          entries.slice(index + 1).forEach(function (later) {
+            later.additions.forEach(function (key) { mcpContent.seen.delete(key); });
+          });
+          rebuildReferences = true;
+        }
+        entry.additions.forEach(function (key) { mcpContent.seen.delete(key); });
+      });
+      countBefore(messages.length);
+      if (prefix) prefix.addedTokens = added;
+      return prefixEstimate + added;
+    }
+    function budgetNumbers(input, service, summary) {
+      var configuredWindow = Number(input.budgets && input.budgets.maxContextTokens) || DEFAULT_CONTEXT_WINDOW;
+      var providerWindow = Number(service.maxContextTokens) || configuredWindow;
+      var summaryWindow = summary && Number(service.summaryMaxContextTokens);
+      var mainWindow = Math.min(configuredWindow, providerWindow);
+      var contextWindow = summaryWindow && service.model !== input.service.model
+        ? summaryWindow : Math.min(mainWindow, summaryWindow || mainWindow);
+      if (service.contextWindow > 0) contextWindow = Math.min(contextWindow, service.contextWindow);
+      var effectiveWindow = Math.floor(contextWindow * EFFECTIVE_WINDOW_RATIO);
+      var configuredOutput = Number(input.budgets && input.budgets.maxOutputTokens) || DEFAULT_OUTPUT_TOKENS;
+      var providerVariant = input.providerCacheVariant || {};
+      var protocol = text(providerVariant.protocol || service.protocol).toLowerCase();
+      var floor = summary ? providerVariant.summaryAnthropicMaxTokensFloor : providerVariant.anthropicMaxTokensFloor;
+      var minimumOutput = protocol === 'anthropic' ? Math.max(1, Math.floor(Number(floor) || 0)) : 1;
+      var effectiveOutput = Math.max(configuredOutput, minimumOutput);
+      var outputTokenLimit = protocol === 'anthropic' ? effectiveOutput : undefined;
+      var localReserve = summary && Number(service.summaryMaxOutputTokens);
+      var outputReserve = Math.max(outputTokenLimit || 0, localReserve || effectiveOutput);
+      var safety = Math.max(MIN_SAFETY_TOKENS, Math.floor(contextWindow * SAFETY_RATIO), contextWindow - effectiveWindow - outputReserve);
+      var inputLimit = Math.max(0, contextWindow - outputReserve - safety);
+      var compactLimit = deps.modelSettings.autoCompactTokenLimit(contextWindow, service.autoCompactTokenLimit);
       return {
         contextWindow: contextWindow,
+        effectiveWindow: effectiveWindow,
+        autoCompactTokenLimit: Math.min(inputLimit, compactLimit),
+        minimumOutputTokens: minimumOutput,
+        thinkingBudgetTokens: summary && providerVariant.summaryThinkingBudgetTokens || undefined,
+        outputTokenLimit: outputTokenLimit,
         effectiveMaxOutputTokens: effectiveOutput,
-        outputReserve: effectiveOutput,
+        outputReserve: outputReserve,
         providerSafetyReserve: safety,
-        inputLimit: contextWindow - effectiveOutput - safety,
+        inputLimit: inputLimit,
       };
     }
     function remainingBudgets(input, active) {
@@ -532,7 +653,7 @@
         toolCalls: Math.max(0, Number(budgets.maxToolCalls) - Number(counters.toolCallCount || 0)),
       };
       if (Number(budgets.maxWallTimeMs) > 0) {
-        remaining.wallTimeMs = Math.max(0, Number(budgets.maxWallTimeMs) - (Number(clock()) - Number(active.startedAt || clock())));
+        remaining.wallTimeMs = Math.max(0, Number(budgets.maxWallTimeMs) - (Number(clock()) - Number(active.startedAt || counters.startedAt || clock())));
       }
       return remaining;
     }
@@ -578,6 +699,58 @@
       }
       return true;
     }
+    async function restoreLegacyOffloads(events, previous, decisions) {
+      if (!previous || Array.isArray(previous.toolOffloads)) return;
+      var cursor = events.findLastIndex(function (event) { return event.sequence === previous.sequence; });
+      var source = events[cursor];
+      if (!source) return;
+      var snapshot = source.payloadRef ? await journalMaterializer.materializeEvent(source) : source;
+      var request = snapshot.payload && snapshot.payload.request;
+      if (!request || !Array.isArray(request.messages)) return;
+      for (var index = request.messages.length - 1; index >= 0; index--) {
+        var message = request.messages[index];
+        if (message.role !== 'tool') continue;
+        while (cursor > 0 && !terminalToolEvent(events[cursor - 1].type)) cursor--;
+        if (!cursor) break;
+        var result = events[--cursor];
+        if (result.toolCallId !== message.toolCallId) continue;
+        var receipt = message.content;
+        if (Array.isArray(receipt) && receipt[0] && receipt[0].type === 'text' && /^\{"ok":/.test(receipt[0].text)) {
+          try { receipt = JSON.parse(receipt[0].text); } catch (_) { continue; }
+        }
+        if (!receipt || !receipt.detail || !receipt.facts || !/^performed 仅表示副作用/.test(receipt.note)) continue;
+        if (receipt.detail.available !== false && (receipt.detail.method !== 'GET'
+            || receipt.detail.uri !== deps.projection.detailUri(result.sequence, 'tool') || !Number.isSafeInteger(receipt.detail.chars))) continue;
+        decisions.set(result.sequence, { sequence: result.sequence, legacy: true, legacyChars: receipt.detail.chars });
+      }
+    }
+    async function projectedUnits(events, input, checkpoint, metadata, journalEvents) {
+      var previous = latestPromptState(events);
+      var fresh = input.toolDecisions || new Map();
+      if (!fresh.size) await restoreLegacyOffloads(journalEvents, previous, fresh);
+      var offloaded = {
+        automatic: new Set(), selected: new Set(), decisions: new Map(fresh), pending: new WeakMap(),
+        through: Math.max(previous && previous.sequence || 0, checkpoint && checkpoint.throughSequence || 0),
+      };
+      var units = buildAtomicUnits(events, input, offloaded);
+      var scope = deps.offloadedDetails.createScope(events, units, offloaded.automatic, checkpoint, metadata);
+      var retired = scope.selected.has(scope.checkpointSequence);
+      if (scope.summaries.size) units.forEach(function (unit) {
+        if (unit.kind === 'model_context') unit.messages.forEach(function (message) {
+          deps.prompt.projectActiveSummaries(message, !retired && unit.startSequence > scope.checkpointSequence, scope.candidates);
+        });
+      });
+      return { units: units, offloadScope: scope, pending: offloaded.pending, previousPromptState: previous };
+    }
+    async function restoreOffloadScope(lease) {
+      await lease.assertActive();
+      var metadata = await journal.getMetadata(lease.conversationId);
+      var events = deps.offloadedDetails.branchEvents(await journal.getAllEvents(lease.conversationId), metadata);
+      var checkpoint = await journal.getActiveCheckpoint(lease.conversationId);
+      var restored = await projectedUnits(await journalMaterializer.materializeEvents(events, { view: 'runtime' }), {}, checkpoint, metadata, events);
+      await lease.assertActive();
+      options.setOffloadScope(restored.offloadScope);
+    }
     async function assemble(input, flags) {
       flags = flags || {};
       if (input.lease && typeof input.lease.assertActive === 'function') {
@@ -588,14 +761,17 @@
       }
       var generation = await validateGeneration(input);
       if (!input.service || !text(input.service.model)) throw contextError('SERVICE_NOT_FOUND', 'Resolved Model Service is required by ContextBuilder');
-      var journalEvents = await journal.getAllEvents(input.conversationId);
-      var events = await journalMaterializer.materializeEvents(journalEvents, { view: 'runtime' });
-      events = await materializeResourceResults(events);
-      var checkpoint = await journal.getActiveCheckpoint(input.conversationId);
+      var journalEvents = flags.preview ? flags.preview.events
+        : deps.offloadedDetails.branchEvents(await journal.getAllEvents(input.conversationId), generation.metadata);
+      var events = flags.preview ? flags.preview.projectionEvents
+        : await materializeResourceResults(await journalMaterializer.materializeEvents(journalEvents, { view: 'runtime' }));
+      var checkpoint = flags.checkpoint || await journal.getActiveCheckpoint(input.conversationId);
       if (checkpoint && checkpoint.throughSequence > generation.metadata.lastSequence) {
         throw contextError('CHECKPOINT_INVALID', 'SummaryCheckpoint points beyond the Journal');
       }
-      var units = buildAtomicUnits(events, input);
+      var projected = flags.preview || await projectedUnits(events, input, checkpoint, generation.metadata, journalEvents);
+      var units = projected.units;
+      var offloadScope = projected.offloadScope;
       var generationSteeringEvents = events.filter(function (event) {
         return event && event.type === 'steering_message_appended'
           && event.generationId === input.generationId;
@@ -609,15 +785,22 @@
           units: incomplete.map(function (unit) { return { kind: unit.kind, startSequence: unit.startSequence, endSequence: unit.endSequence, inFlight: unit.inFlight }; }),
         });
       }
-      var tailUnits = units.filter(function (unit) { return unit.endSequence > throughSequence; });
+      var tailUnits = units.filter(function (unit) {
+        return unit.endSequence > throughSequence || deps.summary.retainedUnit(unit, checkpoint);
+      });
       // The Provider sees one Journal-ordered stream. Re-bucketing by turn and
       // concatenating later can reorder a prefix during recovery or steering.
-      var mcpContent = { seen: new Map(), hasReferences: false };
-      var tailMessages = flattenUnits(tailUnits, mcpContent);
-      var currentUnits = tailUnits.filter(function (unit) { return unit.turnId === input.turnId; });
-      var historyUnits = tailUnits.filter(function (unit) { return unit.turnId !== input.turnId; });
-      var historyMessages = flattenUnits(historyUnits);
-      var currentMessages = flattenUnits(currentUnits);
+      var mcpContent = { seen: new Map(), hasReferences: false, pending: projected.pending, results: [] };
+      var tailMessages = [];
+      var currentUnits = [], historyUnits = [];
+      var currentMessages = [], historyMessages = [];
+      tailUnits.forEach(function (unit) {
+        var current = unit.turnId === input.turnId;
+        var messages = compactToolProjection(unit.messages, mcpContent, tailMessages.length);
+        tailMessages.push(...messages);
+        (current ? currentUnits : historyUnits).push(unit);
+        (current ? currentMessages : historyMessages).push(...messages);
+      });
       var remaining = remainingBudgets(input, generation.active);
       var dynamic = await resolveRuntimeContext({
         conversationId: input.conversationId,
@@ -668,7 +851,10 @@
         surface: input.surface,
         entry: Object.assign({}, input.entry || {}, { currentResource: currentResource }),
         currentResource: currentResource,
-        conversationSummary: checkpoint ? clone(checkpoint.summary) : null,
+        conversationSummary: checkpoint && (flags.preview || !offloadScope.selected.has(offloadScope.checkpointSequence)) ? clone(checkpoint.summary) : null,
+        summarySequence: flags.preview ? null : offloadScope.checkpointSequence,
+        committedSummary: !flags.preview && !!offloadScope.checkpointSequence,
+        topicSummaries: tailUnits.flatMap(function (unit) { return unit.topicSummaries || []; }),
         representation: dynamic.representation === undefined ? input.representation : dynamic.representation,
         assistantPrompt: dynamic.assistantPrompt,
         selectedSkills: dynamic.selectedSkills || input.selectedSkills,
@@ -686,7 +872,10 @@
           exposedToolNames: policy.exposedToolNames,
           permissionScope: resourceContext.permissionScope,
           allowedRouteMethods: resourceContext.allowedRouteMethods,
-          context: resourceContext,
+          context: Object.assign({}, resourceContext, {
+            discloseOffloadedDetails: promptInput.committedSummary,
+            discloseOffloads: (offloadScope.candidates.size > 0 || !!offloadScope.revision) && policy.exposedToolNames.includes('GET') && policy.exposedToolNames.includes('POST'),
+          }),
           currentResource: promptInput.currentResource,
           representation: promptInput.representation,
           additionalResourceUris: (Array.isArray(dynamic.additionalResourceUris)
@@ -697,9 +886,9 @@
             pluginContext.map(function (plugin) { return plugin.uri; })),
         })
         : { schemaVersion: 1, contracts: [], text: '' };
-      var epoch = contextEpoch(checkpoint);
-      var previousPromptState = latestPromptState(events);
-      var samePromptEpoch = !!(previousPromptState && text(previousPromptState.contextEpoch) === epoch);
+      var epoch = contextEpoch(checkpoint, offloadScope.revision);
+      var previousPromptState = projected.previousPromptState;
+      var samePromptEpoch = !!(previousPromptState && text(previousPromptState.contextEpoch).replace(/:offload:\d+$/, '') === contextEpoch(checkpoint));
       // Start each user turn/generation and each compacted context with a full
       // snapshot. Within the turn, preserve prior input and append field updates.
       var previousRuntimeContext = samePromptEpoch
@@ -707,6 +896,12 @@
         && text(previousPromptState.turnId) === text(input.turnId)
         ? previousPromptState.runtimeContextState : null;
       var composedPrompt = prompt.buildPrompt(Object.assign({}, promptInput, {
+        canOffloadDetails: policy.exposedToolNames.includes('OPTIONS') && (capabilityGuidance.routeCatalog || []).some(function (route) {
+          return route.template === deps.projection.OFFLOADS_URI && route.methods.includes('GET') && route.methods.includes('POST');
+        }),
+        canReadOffloadedDetails: (capabilityGuidance.routeCatalog || []).some(function (route) {
+          return route.template === deps.projection.OFFLOADED_DETAILS_URI && route.methods.includes('GET');
+        }),
         capabilityGuidance: capabilityGuidance.text,
         previousRuntimeContext: previousRuntimeContext,
       }));
@@ -745,6 +940,7 @@
         appendedRequestGuidance
       ).concat(runtimeContextMessage(runtimeContext));
       var budget = budgetNumbers(input, input.service);
+      if (!budget.inputLimit) throw contextError('OUTPUT_BUDGET_INVALID', '输出预留和安全余量已占满主模型窗口', budget);
       var appendedRecordingContext = composedPrompt.runtimeContextFields
         ? composedPrompt.runtimeContextFields.recordingContext : promptInput.recordingContext;
       var recordingContextTokens = appendedRecordingContext
@@ -769,6 +965,8 @@
       // adapter maps them to a different wire representation.
       delete cacheProviderVariant.maxTokens;
       delete cacheProviderVariant.anthropicMaxTokensFloor;
+      delete cacheProviderVariant.summaryAnthropicMaxTokensFloor;
+      delete cacheProviderVariant.summaryThinkingBudgetTokens;
       delete cacheProviderVariant.effectiveMaxOutputTokens;
       delete cacheProviderVariant.reasoningEffort;
       delete cacheProviderVariant.temperature;
@@ -777,12 +975,11 @@
       var toolSchemaHash = await sha256(tools, cryptoApi);
       var systemPromptHash = await sha256(systemPrompt, cryptoApi);
       var cachePrefixMessages = currentPromptMessages.concat(contextAppendMessages);
-      var providerMessageTokens = estimate(cachePrefixMessages, 'messages', input.service);
       // This key describes only the stable cache prefix. Mutable profile and
       // request guidance deliberately stay out of it because their revisions
       // are appended to the conversation and must not invalidate that prefix.
       var cacheEpochHash = await sha256({
-        schemaVersion: 1,
+        schemaVersion: 2,
         conversationId: input.conversationId,
         contextEpoch: epoch,
         promptVersion: composedPrompt.promptVersion,
@@ -800,13 +997,22 @@
         epoch,
         cacheEpochHash
       );
+      var prefixUsage = appendOnlyPrefixVerified && measuredPrefix(events, previousPromptState, input.service);
+      var systemTokens = estimate(systemCore, 'system', input.service);
+      var schemaTokens = estimate(tools, 'toolSchemas', input.service);
+      var envelopeTokens = Math.max(PROVIDER_ENVELOPE_TOKENS, estimate({ model: input.service.model, purpose: 'main' }, 'providerEnvelope', input.service));
+      var providerMessageTokens = budgetMessages(input, cachePrefixMessages, mcpContent, {
+        prefix: prefixUsage, fixedTokens: systemTokens + schemaTokens + envelopeTokens,
+        capacity: budget.inputLimit, scope: offloadScope, shift: currentPromptMessages.length - tailMessages.length,
+        canQuery: policy.exposedToolNames.includes('OPTIONS') && resourceContext.offloadCapable,
+      });
       var buckets = {
-        system: estimate(systemCore, 'system', input.service),
+        system: systemTokens,
         activeRuntimeGuidance: appendedRequestGuidance && activeRuntimeGuidance
           ? estimate(activeRuntimeGuidance, 'activeRuntimeGuidance', input.service) : 0,
         capabilityGuidance: appendedRequestGuidance && capabilityGuidance.text
           ? estimate(capabilityGuidance.text, 'capabilityGuidance', input.service) : 0,
-        toolSchemas: estimate(tools, 'toolSchemas', input.service),
+        toolSchemas: schemaTokens,
         profileGuidance: profileGuidanceTokens,
         requestGuidance: requestGuidanceTokens,
         messages: providerMessageTokens,
@@ -814,14 +1020,16 @@
         recordingContext: recordingContextTokens,
         recentHistory: estimate(historyMessages, 'recentHistory', input.service),
         currentTurn: estimate(currentMessages, 'currentTurn', input.service),
-        providerEnvelope: Math.max(PROVIDER_ENVELOPE_TOKENS, estimate({ model: input.service.model, purpose: 'main' }, 'providerEnvelope', input.service)),
+        providerEnvelope: envelopeTokens,
         outputReserve: budget.outputReserve,
         safetyReserve: budget.providerSafetyReserve,
       };
       // Budget the exact Provider-visible message projection. The cache may
       // make part of it cheaper at billing time, but it does not remove those
       // tokens from the model context window or from semantic attention.
-      var inputTokens = buckets.system + buckets.toolSchemas + buckets.messages + buckets.providerEnvelope;
+      var projectedTokens = buckets.system + buckets.toolSchemas + buckets.messages;
+      var factor = calibrations[text(input.service.id || input.service.serviceId) + ':' + text(input.service.model)] || 1;
+      var inputTokens = prefixUsage ? prefixUsage.measuredInputTokens + prefixUsage.addedTokens : projectedTokens + buckets.providerEnvelope;
       var mandatoryTokens = inputTokens;
       var trace = {
         schemaVersion: 1,
@@ -857,12 +1065,16 @@
         tailStartSequence: tailUnits[0] && tailUnits[0].startSequence || null,
         tailEndSequence: tailUnits.at(-1) && tailUnits.at(-1).endSequence || null,
         contextWindow: budget.contextWindow,
+        effectiveWindow: budget.effectiveWindow,
         inputLimit: budget.inputLimit,
-        highWaterRatio: HIGH_WATER_RATIO,
+        autoCompactTokenLimit: budget.autoCompactTokenLimit,
+        highWaterRatio: budget.inputLimit ? budget.autoCompactTokenLimit / budget.inputLimit : 0,
         lowWaterRatio: LOW_WATER_RATIO,
         overflowLowWaterRatio: OVERFLOW_LOW_WATER_RATIO,
         buckets: buckets,
         inputTokens: inputTokens,
+        rawEstimatedInputTokens: Math.ceil(projectedTokens / factor) + buckets.providerEnvelope,
+        prefixUsage: prefixUsage || null,
         mandatoryTokens: mandatoryTokens,
         exposedToolNames: policy.exposedToolNames.slice(),
         registeredToolNames: policy.registeredToolNames.slice(),
@@ -886,6 +1098,8 @@
         generation: generation,
         events: journalEvents,
         projectionEvents: events,
+        offloadScope: offloadScope,
+        previousPromptState: previousPromptState,
         units: units,
         tailUnits: tailUnits,
         currentUnits: currentUnits,
@@ -913,24 +1127,29 @@
       };
     }
 
-    async function maybeSummarize(input, assembled, targetRatio, force) {
+    async function budgetFailure(input, assembled, code, message, trace) {
+      if (input.lease && typeof input.lease.append === 'function') {
+        await input.lease.append({
+          type: 'summary_failed', modelRequestId: idGenerator('summary_preflight'),
+          payload: {
+            stage: 'budget', attempt: 0, logicalRequestId: idGenerator('summary_logical'),
+            errorCode: code, error: message, contextTrace: trace,
+            serviceId: trace.serviceId, resolvedSummaryModel: trace.resolvedSummaryModel,
+            throughSequence: trace.throughSequence, oldCheckpointId: assembled.trace.checkpointId,
+          },
+        });
+      }
+      throw contextError(code, message, trace);
+    }
+    async function maybeSummarize(input, assembled, targetRatio, force, pass) {
       if (!summaryPipeline || typeof summaryPipeline.advance !== 'function') return null;
-      var boundary = deps.summary.selectBoundary(assembled.units, {
-        previousThroughSequence: assembled.checkpoint && assembled.checkpoint.throughSequence || 0,
-        keepRecentUserTurns: 2,
-      });
-      if (!boundary) return null;
-      var sourceEvents = assembled.projectionEvents.filter(function (event) {
-        return event.sequence > (assembled.checkpoint && assembled.checkpoint.throughSequence || 0)
-          && event.sequence <= boundary.throughSequence;
-      });
-      var summarySource = sourceEvents.map(deps.summary.summaryModelEvent);
-      var summarySourceTokens = estimate(summarySource, 'summarySource', input.service);
-      var summarySystemTokens = estimate(deps.summary.SUMMARY_SYSTEM_PROMPT, 'summarySystem', input.service);
-      var summarySchemaTokens = estimate(deps.summary.SUMMARY_JSON_SCHEMA, 'summarySchema', input.service);
-      var summaryOutputReserve = Math.min(4096, assembled.budget.effectiveMaxOutputTokens);
+      if (assembled.generation.active.summaryCircuitOpen) throw contextError('SUMMARY_CIRCUIT_OPEN', 'Summary circuit breaker is open for this generation');
       var summaryModel = deps.summary.resolveSummaryModel(input.service);
-      var summaryTrace = {
+      var service = Object.assign({}, input.service, { model: summaryModel.resolvedSummaryModel });
+      var budget = budgetNumbers(input, service, true);
+      var previousThrough = assembled.trace.throughSequence;
+      var boundaries = deps.summary.completePrefixes(assembled.units, previousThrough);
+      var trace = {
         purpose: 'context_summary',
         conversationId: input.conversationId,
         generationId: input.generationId,
@@ -938,78 +1157,138 @@
         serviceId: summaryModel.serviceId,
         resolvedSummaryModel: summaryModel.resolvedSummaryModel,
         fallbackToMainModel: summaryModel.fallbackToMainModel,
+        pass: pass,
         targetRatio: targetRatio,
         forced: force === true,
-        buckets: {
-          system: summarySystemTokens,
-          source: summarySourceTokens,
-          responseSchema: summarySchemaTokens,
-          providerEnvelope: PROVIDER_ENVELOPE_TOKENS,
-          outputReserve: summaryOutputReserve,
-          safetyReserve: assembled.budget.providerSafetyReserve,
-        },
-        inputLimit: assembled.budget.inputLimit,
+        previousThroughSequence: previousThrough,
+        mainInputTokens: assembled.trace.inputTokens,
+        mainInputLimit: assembled.budget.inputLimit,
+        autoCompactTokenLimit: assembled.budget.autoCompactTokenLimit,
+        contextWindow: budget.contextWindow,
+        effectiveWindow: budget.effectiveWindow,
+        inputLimit: budget.inputLimit,
+        summaryMaxOutputTokens: service.summaryMaxOutputTokens || undefined,
+        minimumOutputTokens: budget.minimumOutputTokens,
+        thinkingBudgetTokens: budget.thinkingBudgetTokens,
+        outputReserve: budget.outputReserve,
+        outputTokenLimit: budget.outputTokenLimit,
+        estimated: true,
       };
-      summaryTrace.inputTokens = summarySystemTokens + summarySourceTokens + summarySchemaTokens + PROVIDER_ENVELOPE_TOKENS;
-      if (summaryTrace.inputTokens > summaryTrace.inputLimit) {
-        throw contextError('CONTEXT_EXHAUSTED', 'Summary request itself exceeds the governed input limit', summaryTrace);
+      if (!boundaries.length) {
+        if (assembled.trace.inputTokens <= assembled.budget.inputLimit && !force) return null;
+        return budgetFailure(input, assembled, 'SUMMARY_BOUNDARY_UNAVAILABLE', 'No new complete assistant or tool group is available', trace);
       }
+      if (!budget.inputLimit) return budgetFailure(input, assembled, 'SUMMARY_OUTPUT_BUDGET_INVALID',
+        '摘要输出预留和安全余量已占满摘要模型窗口', trace);
+      var logicalRequestId = idGenerator('summary_logical');
+      var request = budget.outputTokenLimit ? { maxOutputTokens: budget.effectiveMaxOutputTokens } : {};
+      var base = buildSummaryProviderRequest({
+        logicalRequestId: logicalRequestId, modelRequestId: 'preflight', model: summaryModel, baseRequest: request,
+      });
+      var buckets = {
+        system: estimate(base.system, 'summarySystem', service),
+        responseSchema: service.protocol === 'anthropic' ? 0 : estimate(base.responseFormat, 'summarySchema', service),
+        providerEnvelope: Math.max(PROVIDER_ENVELOPE_TOKENS, estimate({
+          model: base.model, messages: base.messages, tools: base.tools, stream: true,
+        }, 'providerEnvelope', service)),
+        outputReserve: budget.outputReserve,
+        safetyReserve: budget.providerSafetyReserve,
+      };
+      var fixedTokens = buckets.system + buckets.responseSchema + buckets.providerEnvelope;
+      var low = 0;
+      var high = boundaries.length - 1;
+      var index = high;
+      var best = null;
+      while (low <= high) {
+        var boundary = boundaries[index];
+        var prepared = await deps.summary.prepareSource(assembled.projectionEvents, assembled.units, assembled.checkpoint, boundary, cryptoApi, assembled.offloadScope);
+        var sourceTokens = estimate(prepared.source, 'summarySource', service);
+        var candidate = Object.assign({}, trace, {
+          throughSequence: boundary.throughSequence,
+          completeGroupCount: index + 1,
+          buckets: Object.assign({}, buckets, { source: sourceTokens }),
+          inputTokens: fixedTokens + sourceTokens,
+        });
+        if (candidate.inputTokens <= budget.inputLimit) {
+          best = { boundary: boundary, prepared: prepared, trace: candidate };
+          low = index + 1;
+        } else {
+          if (index === 0) return budgetFailure(input, assembled, 'SUMMARY_ATOMIC_GROUP_TOO_LARGE',
+            'The oldest complete group with the previous summary and output reserve exceeds the summary model window', candidate);
+          high = index - 1;
+        }
+        index = Math.floor((low + high) / 2);
+      }
+      var remaining = remainingBudgets(input, assembled.generation.active);
+      if (remaining.wallTimeMs === 0) return budgetFailure(input, assembled, 'SUMMARY_TIME_BUDGET_EXHAUSTED', 'No generation time remains for summary', best.trace);
       return summaryPipeline.advance({
         lease: input.lease,
         service: input.service,
         previousCheckpoint: assembled.checkpoint,
-        boundary: boundary,
-        units: assembled.units,
+        boundary: best.boundary,
+        prepared: best.prepared,
         events: assembled.projectionEvents,
-        logicalRequestId: idGenerator('summary_logical'),
-        contextTrace: summaryTrace,
-        request: {
-          maxOutputTokens: summaryOutputReserve,
-          contextTrace: summaryTrace,
-          baseUrl: input.service.baseUrl,
-          protocol: input.service.protocol,
-          credential: input.service.credential,
-          headers: clone(input.service.headers || {}),
+        logicalRequestId: logicalRequestId,
+        checkProgress: async function (checkpoint) {
+          var preview = await assemble(input, { checkpoint: checkpoint, preview: assembled });
+          return preview.trace.inputTokens < assembled.trace.inputTokens;
         },
+        deadline: remaining.wallTimeMs === undefined ? undefined : Number(clock()) + remaining.wallTimeMs,
+        contextTrace: best.trace,
+        request: request,
       });
     }
 
+    async function compact(input, assembled, force) {
+      var targetRatio = input.reason === 'overflow_retry' ? OVERFLOW_LOW_WATER_RATIO : LOW_WATER_RATIO;
+      var target = Math.min(Math.floor(assembled.budget.inputLimit * targetRatio), assembled.budget.autoCompactTokenLimit - 1);
+      for (var pass = 1; pass <= MAX_SUMMARY_PASSES; pass += 1) {
+        var before = assembled.trace;
+        var result;
+        try {
+          result = await maybeSummarize(input, assembled, targetRatio, force && pass === 1, pass);
+        } catch (error) {
+          if (error && (error.code === 'GENERATION_STALE' || error.code === 'SERVICE_WORKER_TERMINATED'
+              || error.retryable === false || input.lease && input.lease.signal && input.lease.signal.aborted)) throw error;
+          if (input.reason === 'force_summary') throw error;
+          assembled.trace.summaryFailure = error && /^SUMMARY_/.test(error.code)
+            ? { code: error.code, message: error.message } : { code: 'SUMMARY_FAILED', message: 'Summary could not be prepared' };
+          break;
+        }
+        if (!result) break;
+        assembled = await assemble(input);
+        if (assembled.trace.throughSequence <= before.throughSequence || assembled.trace.inputTokens >= before.inputTokens) {
+          assembled.trace.summaryFailure = { code: 'SUMMARY_NO_PROGRESS', message: 'Summary did not reduce the active context' };
+          break;
+        }
+        if (assembled.trace.inputTokens <= target) break;
+        if (pass === MAX_SUMMARY_PASSES) assembled.trace.summaryFailure = { code: 'SUMMARY_PASS_LIMIT', message: 'Summary pass limit reached' };
+      }
+      return assembled;
+    }
+
     async function build(input) {
-      input = input || {};
+      input = Object.assign({}, input, { toolDecisions: new Map() });
       if (!input.conversationId || !input.generationId || !input.turnId) throw new TypeError('ContextBuilder.build requires conversationId, generationId, and turnId');
       var assembled = await assemble(input);
       // The total includes compressible history; exhaust the allowed summary
       // path before rejecting a request that exceeds the input limit.
-      var targetRatio = input.reason === 'overflow_retry' ? OVERFLOW_LOW_WATER_RATIO : LOW_WATER_RATIO;
-      var highWater = Math.floor(assembled.budget.inputLimit * HIGH_WATER_RATIO);
-      var shouldSummarize = input.forceSummary === true || assembled.trace.inputTokens > highWater;
-      var summaryFailure = null;
-      if (shouldSummarize && !input._summaryAdvanced) {
-        if (input.preferences && input.preferences.contextCompression === 'off' && input.forceSummary !== true) {
-          if (assembled.trace.inputTokens > assembled.budget.inputLimit) {
-            throw contextError('CONTEXT_EXHAUSTED', 'Context compression is disabled and the governed input no longer fits', assembled.trace);
-          }
-        } else {
-          try {
-            var advanced = await maybeSummarize(input, assembled, targetRatio, input.forceSummary === true || input.reason === 'overflow_retry');
-            if (advanced) return build(Object.assign({}, input, { _summaryAdvanced: true, forceSummary: false }));
-          } catch (error) {
-            if (error && (error.code === 'GENERATION_STALE' || error.code === 'SERVICE_WORKER_TERMINATED'
-                || error.retryable === false)) throw error;
-            summaryFailure = { code: error && error.code || 'SUMMARY_FAILED', message: error && error.message || String(error) };
-          }
-        }
+      var force = input.forceSummary === true || input.reason === 'overflow_retry';
+      var initialThrough = assembled.trace.throughSequence;
+      var disabled = input.preferences && input.preferences.contextCompression === 'off';
+      if (force || !disabled && assembled.trace.inputTokens >= assembled.budget.autoCompactTokenLimit) {
+        assembled = await compact(input, assembled, force);
       }
-      if (assembled.trace.inputTokens > assembled.budget.inputLimit) {
-        assembled.trace.summaryFailure = summaryFailure;
+      if (assembled.trace.inputTokens > assembled.budget.inputLimit || force && assembled.trace.throughSequence <= initialThrough) {
         throw contextError('CONTEXT_EXHAUSTED', 'Context remains above the governed input limit after allowed compression', assembled.trace);
       }
-      if (summaryFailure) assembled.trace.summaryFailure = summaryFailure;
       var modelRequestId = input.modelRequestId || idGenerator('model_request');
+      if (typeof options.setOffloadScope === 'function') options.setOffloadScope(assembled.offloadScope);
       var requestMessages = assembled.baseMessages.concat(assembled.contextAppendMessages);
       // Verify the complete prior input, including every persisted runtime update.
       var promptState = {
-        schemaVersion: 2,
+        schemaVersion: 3,
+        toolOffloads: Array.from(input.toolDecisions.values()).filter(Boolean),
         generationId: input.generationId,
         turnId: input.turnId,
         contextEpoch: assembled.contextEpoch,
@@ -1054,9 +1333,10 @@
     }
 
     async function forceSummary(input) {
-      var assembled = await assemble(Object.assign({}, input, { reason: input.reason || 'force_summary' }));
-      var result = await maybeSummarize(Object.assign({}, input, { forceSummary: true }), assembled, LOW_WATER_RATIO, true);
-      if (!result) throw contextError('SUMMARY_BOUNDARY_UNAVAILABLE', 'No earlier complete prefix is available to summarize');
+      input = Object.assign({}, input, { reason: 'force_summary', toolDecisions: new Map() });
+      var assembled = await assemble(input);
+      var result = await compact(input, assembled, true);
+      if (result.trace.throughSequence <= assembled.trace.throughSequence) throw contextError('SUMMARY_BOUNDARY_UNAVAILABLE', 'No earlier complete prefix is available to summarize');
       return {
         checkpointId: result.checkpoint.checkpointId,
         throughSequence: result.checkpoint.throughSequence,
@@ -1069,6 +1349,7 @@
       API_VERSION: API_VERSION,
       build: build,
       forceSummary: forceSummary,
+      restoreOffloadScope: restoreOffloadScope,
       recordUsageCalibration: recordUsageCalibration,
       buildAtomicUnits: buildAtomicUnits,
     });

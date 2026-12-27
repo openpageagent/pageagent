@@ -13,6 +13,24 @@ function mcpToCanonicalUri(uri) {
 }
 function validId(id) { return Number.isSafeInteger(id) || typeof id === 'string' && id.length > 0 && id.length <= 200 && !/[\u0000-\u001f\u007f-\u009f]/.test(id); }
 function typedId(id) { return JSON.stringify([typeof id, id]); }
+const JSON_CHUNK_CHARS = 64 * 1024;
+function* textChunks(text) {
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + JSON_CHUNK_CHARS, text.length);
+    if (text.codePointAt(end - 1) > 0xffff) end--;
+    yield text.slice(start, end);
+    start = end;
+  }
+}
+function* toolResultChunks(id, { content: [first, ...images], isError }) {
+  yield '{"jsonrpc":"2.0","id":' + JSON.stringify(id) + ',"result":{"content":[{"type":"text","text":"';
+  for (const chunk of textChunks(first.text)) yield JSON.stringify(chunk).slice(1, -1);
+  yield '"}';
+  for (const image of images) yield ',' + JSON.stringify(image);
+  yield '],"structuredContent":';
+  yield* textChunks(first.text);
+  yield ',"isError":' + JSON.stringify(isError) + '}}';
+}
 class McpHttpHandler {
   constructor(server) {
     this.server = server; this.sessions = new Map(); this.active = 0;
@@ -111,11 +129,17 @@ class McpHttpHandler {
       session.subscriptions.add(uri); session.pending.add(uri); this.flushNotifications(session);
       return {};
     }
-    if (message.method === 'tools/list') return { tools: params.cursor ? [] : this.server.toolDefinitions };
+    if (message.method === 'tools/list') {
+      const offset = params.cursor ? Number(params.cursor.slice(7)) : 0;
+      if (!Number.isSafeInteger(offset)) throw rpcError(-32602, 'Invalid tool cursor');
+      return { tools: this.server.toolDefinitions.slice(offset) };
+    }
     if (message.method === 'tools/call') {
-      if (!arp.METHODS.includes(params.name) || !record(params.arguments)) throw rpcError(-32602, 'Invalid method tool or arguments');
+      if (!arp.METHODS.includes(params.name) || !record(params.arguments)) throw rpcError(-32602, 'Invalid tool or arguments');
       try {
-        return this.server.toolResult(await this.server.callMcpTool(params.name, { ...params.arguments, mcpClientId: options.target }, options));
+        const responseSnapshots = new WeakMap();
+        const envelope = await this.server.callMcpTool(params.name, { ...params.arguments, mcpClientId: options.target }, { ...options, responseSnapshots });
+        return this.server.toolResult(envelope, responseSnapshots);
       } catch (error) {
         const failure = arp.arpError(error.code || 'UPSTREAM_FAILED', error.message, {
           performed: error.performed || 'no', retryable: false,
@@ -166,6 +190,7 @@ class McpHttpHandler {
         error: { code: Number.isSafeInteger(error.code) ? error.code : -32603, message: error.message || 'MCP request failed' } });
     };
     try {
+      if (req.headers['x-page-agent-mcp-source-id'] === this.server.serverId) throw rpcError(-32602, 'HTTP MCP 客户端不能连接当前服务自身', 400);
       const sessionId = req.headers['mcp-session-id'];
       if (sessionId) {
         session = this.sessions.get(sessionId);
@@ -244,8 +269,8 @@ class McpHttpHandler {
       if (session.seen.size >= LIMITS.seenRequests) throw rpcError(-32000, 'Session ID capacity reached; initialize a new session', 429);
       session.seen.add(key);
       const business = ['tools/call', 'resources/list', 'resources/read', 'resources/subscribe', 'resources/unsubscribe'].includes(message.method);
-      const target = this.target(req, query, session, message.method === 'tools/call' && message.params && message.params.arguments ? message.params.arguments.mcpClientId : undefined);
-      if (!business) { sendJson(req, res, 200, { jsonrpc: '2.0', id: message.id, result: await this.dispatch(message, {}) }); return; }
+      const target = this.target(req, query, session, message.method === 'tools/call' && arp.METHODS.includes(message.params?.name) ? message.params.arguments?.mcpClientId : undefined);
+      if (!business) { sendJson(req, res, 200, { jsonrpc: '2.0', id: message.id, result: await this.dispatch(message, { target }) }); return; }
       if (session.active.size >= LIMITS.httpSessionActive || this.active >= LIMITS.httpActive) throw rpcError(-32000, 'HTTP execution capacity reached', 429);
       const controller = new AbortController(); const lifecycle = { pending: new Set() };
       session.active.set(key, { controller }); this.active++;
@@ -258,8 +283,13 @@ class McpHttpHandler {
         rpcRequestId: message.id };
       try {
         const result = await this.server.withClientTarget({ clientId: target }, () => this.dispatch(message, options), options);
-        sendJson(req, res, 200, { jsonrpc: '2.0', id: message.id, result });
-      } catch (error) { failure(error); }
+        const stream = message.method === 'tools/call' && result.content[0].text?.length >= JSON_CHUNK_CHARS
+          ? { chunks: toolResultChunks(message.id, result), signal: controller.signal.aborted ? signal : controller.signal } : undefined;
+        await sendJson(req, res, 200, { jsonrpc: '2.0', id: message.id, result }, stream);
+      } catch (error) {
+        if (res.headersSent) res.destroy();
+        else failure(error);
+      }
       finally {
         clearTimeout(timeout); signal.removeEventListener('abort', abort);
         Promise.allSettled([...lifecycle.pending]).then(() => {

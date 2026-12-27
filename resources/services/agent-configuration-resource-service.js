@@ -27,6 +27,7 @@
     name: true, baseUrl: true, model: true, visionModel: true, summaryModel: true, protocol: true,
     apiStyle: true, providerType: true, provider_type: true, reasoningProviderType: true,
     userAgent: true, maxContextTokens: true,
+    summaryMaxContextTokens: true, summaryMaxOutputTokens: true,
     autoCompactTokenLimit: true, reasoningEffort: true, serviceTier: true, requestTimeoutMs: true,
     maxRetries: true, maxRetryDelayMs: true, contextCompression: true, secret: true,
   });
@@ -322,6 +323,8 @@
         protocol: modelSettings.normalizeModelProtocol(service.protocol),
         userAgent: String(service.userAgent || ''),
         maxContextTokens: Math.max(0, Number(service.maxContextTokens) || 0),
+        summaryMaxContextTokens: Math.max(0, Number(service.summaryMaxContextTokens) || 0),
+        summaryMaxOutputTokens: Math.max(0, Number(service.summaryMaxOutputTokens) || 0),
         autoCompactTokenLimit: Math.max(0, Number(service.autoCompactTokenLimit) || 0),
         reasoningEffort: String(service.reasoningEffort || 'auto'),
         serviceTier: service.serviceTier === 'priority' ? 'priority' : 'auto',
@@ -551,6 +554,9 @@
           var input = {};
           Object.keys(MODEL_MUTABLE_KEYS).forEach(function (key) {
             if (key !== 'secret' && Object.prototype.hasOwnProperty.call(next, key)) input[key] = next[key];
+          });
+          ['summaryModel', 'summaryMaxContextTokens', 'summaryMaxOutputTokens'].forEach(function (key) {
+            if (patchForResource[key] === null) input[key] = key === 'summaryModel' ? '' : 0;
           });
           if (secret !== undefined) input.secret = secret;
           var updated = normalizedModelService(input, serviceId, currentRaw, false);

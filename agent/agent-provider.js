@@ -52,11 +52,13 @@
     var estimatedInput = Number(input && input.contextTrace && input.contextTrace.inputTokens) || 0;
     var outputText = [deps.messages.contentText(commentary), deps.messages.contentText(content), text(reasoning)].filter(Boolean).join('\n');
     var estimatedOutput = Math.max(0, Math.ceil(outputText.length / 4));
+    var cached = deps.utilities.tokenCount(source.cacheReadTokens);
     var usage = {
       inputTokens: Math.max(0, Number(source.inputTokens) || (present ? 0 : estimatedInput)),
       outputTokens: Math.max(0, Number(source.outputTokens) || (present ? 0 : estimatedOutput)),
       reasoningTokens: Math.max(0, Number(source.reasoningTokens) || 0),
-      cacheReadTokens: Math.max(0, Number(source.cacheReadTokens) || 0),
+      cacheReadTokens: cached ?? 0,
+      cacheReadKnown: source.cacheReadKnown !== false && cached !== undefined,
       cacheWriteTokens: Math.max(0, Number(source.cacheWriteTokens) || 0),
       estimated: source.estimated === true || !present,
     };
@@ -123,6 +125,23 @@
     };
   }
 
+  function observeSummaryError(input, error) {
+    var diagnostic = input.summaryDiagnostics;
+    if (!diagnostic || !error) return;
+    var failure = error.body && (error.body.error || error.body);
+    if (error.status) diagnostic.httpStatus = error.status;
+    if (error.name === 'TimeoutError') diagnostic.timedOut = true;
+    if (error.status) {
+      deps.utilities.observeSummary(input, diagnostic.protocol, {
+        error: { param: failure && failure.param, code: failure && (failure.code || failure.type), message: error.message },
+        usage: error.body && error.body.usage,
+      });
+    }
+    if (!diagnostic.providerCode) diagnostic.providerCode = error.code;
+    if (!diagnostic.received && (diagnostic.transportAttempts && !diagnostic.httpStatus
+        || /no stream body|stream ended/i.test(error.message))) diagnostic.noResponse = true;
+  }
+
   function createModelProvider(options) {
     options = options || {};
     var modelSettings = options.modelSettings || deps.modelSettings || root && root.ModelSettings;
@@ -164,10 +183,15 @@
     var compatibility = ProviderCompat && typeof ProviderCompat.resolve === 'function'
       ? ProviderCompat.resolve(service, protocol) : null;
     var anthropicMaxTokensFloor = 0;
+    var summaryAnthropicMaxTokensFloor = 0;
+    var summaryThinkingBudgetTokens = 0;
     if (protocol === 'anthropic' && explicitReasoning
         && !(compatibility && compatibility.target && compatibility.target.anthropicMaxTokens === 'requested')
         && deps.modelSettings && typeof deps.modelSettings.resolveAnthropicMaxTokens === 'function') {
       anthropicMaxTokensFloor = deps.modelSettings.resolveAnthropicMaxTokens(actualModel, effort, 1);
+      var summaryModel = text(service.summaryModel) || actualModel;
+      summaryAnthropicMaxTokensFloor = deps.modelSettings.resolveAnthropicMaxTokens(summaryModel, effort, 1);
+      summaryThinkingBudgetTokens = deps.modelSettings.fixedAnthropicThinkingTokens(summaryModel, effort);
     }
     var endpointPath = protocol === 'responses' ? '/responses'
       : protocol === 'anthropic' ? '/messages' : '/chat/completions';
@@ -188,6 +212,8 @@
       endpoint: endpoint,
       compatId: compatibility && compatibility.id || '',
       anthropicMaxTokensFloor: anthropicMaxTokensFloor,
+      summaryAnthropicMaxTokensFloor: summaryAnthropicMaxTokensFloor,
+      summaryThinkingBudgetTokens: summaryThinkingBudgetTokens,
     };
     return variant;
   }
@@ -228,10 +254,13 @@
       service.model = requestedModel;
       var requestAssistant = Object.assign({}, clone(assistant), {
         model: requestedModel,
-        settings: Object.assign({}, clone(assistant.settings || {}), {
-          maxTokens: Math.max(1, Number(input.maxOutputTokens) || Number(assistant.settings && assistant.settings.maxTokens) || 4096),
-        }),
+        settings: clone(assistant.settings || {}),
       });
+      requestAssistant.settings.maxTokens = Math.max(1, Number(input.maxOutputTokens) || Number(requestAssistant.settings.maxTokens) || 4096);
+      if (input.summaryDiagnostics) {
+        input.summaryDiagnostics.protocol = service.protocol || service.apiStyle;
+        requestAssistant.settings.maxRetries = 0;
+      }
       var adapter = adapterFactory(service, requestAssistant, input);
       if (!adapter || typeof adapter.request !== 'function') throw contractError('Provider adapter does not expose request()');
       var contextTrace = input.contextTrace && typeof input.contextTrace === 'object' ? input.contextTrace : {};
@@ -256,13 +285,15 @@
       });
       try {
         var raw = await adapter.request(adapterInput);
+        if (!raw && input.summaryDiagnostics) return null;
         return normalizeResponse(raw, input, service, requestedModel);
       } catch (error) {
+        observeSummaryError(input, error);
         var classified = classifyError(error, input);
         return {
           schemaVersion: 1, modelRequestId: text(input.modelRequestId), content: [], commentary: [], reasoning: '', calls: [],
           finishReason: classified.finishReason,
-          usage: normalizeUsage(null, input, [], '', []), providerReplay: null,
+          usage: normalizeUsage(error && error.providerUsage, input, [], '', []), providerReplay: null,
           rawMeta: { apiStyle: service.protocol || service.apiStyle, serviceId: service.id, requestedModel: requestedModel, error: classified },
         };
       }

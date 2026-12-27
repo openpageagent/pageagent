@@ -6,7 +6,7 @@
     var state = 'disconnected', reason = null, retryCount = 0, retryLimit = 20, retryTimer, heartbeatTimer, handshakeTimer;
     var pending = new Map(), inbound = new Map(), seen = new Set(), logs = [], waiters = [];
     var observations = { memory: null, disks: {} };
-    var reconnect = true, generation = 0, acknowledged = null, configureQueue = Promise.resolve();
+    var reconnect = true, generation = 0, acknowledged = null, directoryRevision = 0, configureQueue = Promise.resolve();
     var authRequestId = null, helloRequestId = null, helloPending = false, helloInfo = null, authStarted = false;
     var cipher = null, sendQueue = Promise.resolve();
     function hello() {
@@ -84,16 +84,24 @@
       var epoch = generation;
       var work = configureQueue.then(async function () {
         if (epoch !== generation || !identity || !serverInfo) return;
+        acknowledged = null;
         transition('configuring');
         var current = config;
-        var response = await request('local.configure', { grantRevision: current.grantRevision, desktopEnabled: current.desktopEnabled,
-          workspaces: current.workspaces.map(function (workspace) { return { id: workspace.id, kind: workspace.kind,
-            permissions: workspace.permissions, ...(workspace.kind === 'custom' ? { path: workspace.path } : {}) }; }) });
+        var response;
+        try {
+          response = await request('local.configure', { grantRevision: current.grantRevision, desktopEnabled: current.desktopEnabled,
+            workspaces: [{ id: 'startup', kind: 'startup', permissions: c.closedPermissions() }] });
+        } catch (error) {
+          if (epoch === generation && error.reason === 'GRANT_REVISION_CHANGED') {
+            Promise.resolve().then(synchronize).catch(failConnection); return;
+          }
+          throw error;
+        }
         if (epoch !== generation) return;
         var confirmation = await deps.confirm(response, serverInfo.environment.runtime.pathStyle, identity.serverId, config.url, serverInfo.serverName);
         if (epoch !== generation) return;
         config = confirmation.connection;
-        if (confirmation.resync || response.acceptedRevision !== config.grantRevision) {
+        if (confirmation.resync || response.acceptedRevision !== config.grantRevision || response.directoryRevision < directoryRevision) {
           // Queue the new complete snapshot after the current configure has settled.
           Promise.resolve().then(synchronize).catch(failConnection); return;
         }
@@ -101,6 +109,7 @@
           var observed = observations.disks[id], workspace = response.workspaces.find(function (item) { return item.id === id; });
           if (!workspace || workspace.state !== 'ready' || !Object.values(workspace.effectivePermissions).some(Boolean) || observed.resolvedPath !== workspace.resolvedPath || observed.grantRevision !== response.acceptedRevision) delete observations.disks[id];
         });
+        directoryRevision = response.directoryRevision;
         acknowledged = response; reconnect = config.enabled; transition('ready'); retryCount = 0; settleWaiters();
       });
       work = work.catch(function (error) { if (epoch === generation) throw error; });
@@ -109,7 +118,7 @@
     function connectionClosed(current, detail) {
       if (!current || current !== socket) return;
       generation++;
-      socket = null; identity = null; cipher = null; acknowledged = null;
+      socket = null; identity = null; cipher = null; acknowledged = null; directoryRevision = 0;
       clearInterval(heartbeatTimer); clearTimeout(handshakeTimer); clearTimeout(retryTimer);
       pending.forEach(function (_, id) { finish(id, unknown('连接中断，执行结果未知；请勿自动重试')); });
       inbound.forEach(function (controller) { controller.abort('连接断开'); }); inbound.clear(); seen.clear();
@@ -257,10 +266,14 @@
         if (first) await synchronize(); else if (deps.onChange) deps.onChange(); return;
       }
       if (value.type === 'server.status') {
+        directoryRevision = Math.max(directoryRevision, value.directoryRevision);
         if (serverInfo) serverInfo.capabilities.audit.available = value.audit.available;
         if (serverInfo && value.environmentRevision > serverInfo.environment.revision) {
           serverInfo.environment = Object.assign({}, serverInfo.environment, { stale: true, reason: 'ENVIRONMENT_CHANGED' });
           hello();
+        }
+        if (acknowledged && directoryRevision > acknowledged.directoryRevision) {
+          acknowledged = null; transition('configuring'); synchronize().catch(failConnection);
         }
         if (deps.onChange) deps.onChange(); return;
       }
@@ -301,7 +314,7 @@
         var error = Object.assign(new Error(value.error && value.error.message || '操作失败'), value.error || {}, {
           performed: value.receipt && value.receipt.performed || (entry.type === 'mail.send' ? 'unknown' : 'no'), receipt: value.receipt, execution: value.execution, result: value.result, audit: value.audit });
         finish(value.requestId, error);
-        if (['WORKSPACE_CHANGED', 'GRANT_REVISION_CHANGED'].includes(error.reason)) { transition('configuring'); synchronize().catch(failConnection); }
+        if (entry.type !== 'local.configure' && ['WORKSPACE_CHANGED', 'GRANT_REVISION_CHANGED'].includes(error.reason)) { transition('configuring'); synchronize().catch(failConnection); }
       }
     }
     async function connect(password) {
@@ -350,7 +363,7 @@
       if (deps.onResetTargets) deps.onResetTargets();
       pending.forEach(function (_, id) { cancel(id, stopReason || 'user'); finish(id, unknown('连接已关闭，执行结果可能未知')); });
       inbound.forEach(function (controller) { controller.abort('连接关闭'); }); inbound.clear(); seen.clear();
-      var old = socket; socket = null; if (old) old.close(); identity = null; cipher = null; acknowledged = null; serverInfo = null;
+      var old = socket; socket = null; if (old) old.close(); identity = null; cipher = null; acknowledged = null; directoryRevision = 0; serverInfo = null;
       transition(nextState || 'disconnected'); settleWaiters(new Error('连接已关闭'));
     }
     function connectAttempt(options) {

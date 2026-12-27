@@ -20,6 +20,21 @@
 
 Fast 适用于 OpenAI Responses 和 Chat Completions 的文本、视觉及摘要请求，Anthropic Messages 不支持。实际可用性取决于模型、账户及服务商或代理，可能增加费用或额度消耗。
 
+## 对话摘要的窗口与输出
+
+在「模型配置」编辑对话使用的服务，填写「摘要模型名」并保存。留空则用本轮文本模型。摘要共用该服务的地址、协议和凭据。
+
+| 设置 | `/model-services/{serviceId}` 字段 | 用途 |
+| --- | --- | --- |
+| 摘要上下文上限（1 K = 1000 Token） | `summaryMaxContextTokens` | 默认沿用对话窗口。使用同一模型时只能调低，另选模型可独立设置。 |
+| 摘要输出预留（Token，含思考） | `summaryMaxOutputTokens` | 默认沿用对话预算。预留越多，每批可读的历史越少；预留不足可能超出窗口。 |
+
+两项按服务保存，ARP 和备份均使用整数 Token（0–1000000）。留空、填 0 或通过 PATCH 设为 `null` 可恢复默认值。
+
+**输出预留不限制摘要长度。** Messages 的思考和正文共用输出预算（默认 4096 Token）。固定思考时，扩展会为正文至少留出 1024 Token。摘要预留低于实际请求额度时按后者计算。
+
+摘要被截断、格式不符或未能缩短上下文时，保留上次成功的摘要。排查时导出对话，在 `journal.jsonl` 中按 `logicalRequestId` 和 `attempt` 查找 `summary_failed`，核对错误码和输出预留。
+
 ## Provider 与 compat
 
 ```text

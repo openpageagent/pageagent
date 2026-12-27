@@ -161,26 +161,40 @@
     }
     var beforeContext = pickContext(args.beforeContext, args.before);
     var afterContext = pickContext(args.afterContext, args.after);
+    function* matchingLines(text, firstLine) {
+      var source = String(text || '');
+      var lines = source.split(/\r?\n/);
+      var offset = 0;
+      for (var index = 0; index < lines.length; index++) {
+        if (!firstLine || index + 1 >= firstLine) {
+          regex.lastIndex = 0;
+          var hit = regex.exec(lines[index]);
+          if (hit) yield { lines: lines, index: index, offset: offset, matchOffset: offset + hit.index, matchLength: hit[0].length };
+        }
+        offset += lines[index].length;
+        offset += source.charAt(offset) === '\r' ? 2 : 1;
+      }
+    }
     function search(text, maxMatches) {
-      var lines = String(text || '').split(/\r?\n/), matches = [], truncated = false;
+      var lines, matches = [], truncated = false;
       maxMatches = maxMatches === undefined ? Math.min(limit, perItemLimit) : maxMatches;
       function line(index, kind) {
         var value = lines[index];
         return { line: index + 1, kind: kind, content: value.length > maxLineLength ? value.slice(0, maxLineLength) + '...' : value.trim() };
       }
-      for (var i = 0; i < lines.length; i++) {
-        regex.lastIndex = 0;
-        if (!regex.test(lines[i])) continue;
+      for (var hit of matchingLines(text)) {
         if (matches.length >= maxMatches) { truncated = true; break; }
+        lines = hit.lines;
+        var index = hit.index;
         var before = [], after = [];
-        for (var j = Math.max(0, i - beforeContext); j < i; j++) before.push(line(j, 'before'));
-        for (var k = i + 1; k <= Math.min(lines.length - 1, i + afterContext); k++) after.push(line(k, 'after'));
-        var match = line(i, 'match');
-        matches.push({ line: i + 1, content: match.content, before: before, after: after, lines: before.concat([match], after) });
+        for (var previous = Math.max(0, index - beforeContext); previous < index; previous++) before.push(line(previous, 'before'));
+        for (var next = index + 1; next <= Math.min(lines.length - 1, index + afterContext); next++) after.push(line(next, 'after'));
+        var match = line(index, 'match');
+        matches.push({ line: index + 1, content: match.content, before: before, after: after, lines: before.concat([match], after) });
       }
       return { mode: 'grep', pattern: pattern, fixedStrings: fixedStrings, caseSensitive: args.caseSensitive === true, beforeContext: beforeContext, afterContext: afterContext, perItemLimit: perItemLimit, total: matches.length, truncated: truncated, matches: matches };
     }
-    return { pattern: pattern, fixedStrings: fixedStrings, beforeContext: beforeContext, afterContext: afterContext, limit: limit, perItemLimit: perItemLimit, search: search };
+    return { pattern: pattern, fixedStrings: fixedStrings, beforeContext: beforeContext, afterContext: afterContext, limit: limit, perItemLimit: perItemLimit, search: search, matchingLines: matchingLines };
   }
 
   function create(options) {

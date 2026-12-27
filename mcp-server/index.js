@@ -17,6 +17,7 @@ const { ExecutionControl, terminationCapability, safeError } = require('./execut
 const { EnvironmentInfo, discoverBash } = require('./environment-info');
 const { capabilities: desktopCapabilities } = require('./desktop-operations');
 const { createLocalConnection } = require('./local-connection');
+const { DirectoryGrants } = require('./directory-grants');
 const { createMailQueue } = require('./mail-queue');
 const { ExtensionRequestBroker, isArpEnvelope, normalizeTransportContext } = require('./extension-request-broker');
 const { createHttpApi } = require('./http-api');
@@ -26,6 +27,7 @@ const { Archive } = require('./archive');
 const { BotService } = require('./bot-service');
 const { PostgresService } = require('./postgres-service');
 const { DevToolsService } = require('./devtools-service');
+const { HttpMcpClients } = require('./http-mcp-clients');
 const { deletionGuidance } = require('../shared/devtools-catalog');
 const { createBotHttpApi } = require('./bot-http-api');
 const { createConfigApi } = require('./config-api');
@@ -39,7 +41,8 @@ function checkNodeVersion() {
 function parseCliArgs(argv) {
   const options = {}; const positional = [];
   const names = { '--ws-port': 'wsPort', '--http-port': 'httpPort', '--host': 'host', '--ws-host': 'wsHost',
-    '--http-host': 'httpHost', '--server-name': 'serverName', '--state-dir': 'stateDir', '--password': 'password', '--audit-command-content': 'auditCommandContent' };
+    '--http-host': 'httpHost', '--server-name': 'serverName', '--state-dir': 'stateDir', '--password': 'password', '--audit-command-content': 'auditCommandContent',
+    '--http-mcp-servers-file': 'httpMcpServersFile', '--directories-file': 'directoriesFile' };
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (!argument.startsWith('--')) { positional.push(argument); continue; }
@@ -101,14 +104,19 @@ class PageAgentMCPServer {
     this.connectionLogs = [];
     this.requestBroker = new ExtensionRequestBroker((socket, body, callback) => this.send(socket, body, callback));
     this.mailQueue = createMailQueue(); this.mailRequests = new Set(); this.closing = false;
-    this.instructions = '本 MCP 的 /local/* 在服务端直接执行文件、Bash、环境与桌面操作，不依赖扩展连接或扩展授权，也不需要 mcpClientId、connectionId 或 workspaceId。'
+    this.instructions = '本 MCP 固定提供 GET、POST、PUT、PATCH、DELETE、OPTIONS 六个 ARP 方法工具。'
+      + '访问本服务时，优先使用已注册的 MCP GET、POST、PUT、PATCH、DELETE、OPTIONS 工具。不得仅为查询目录或调用工具而创建 Python、curl 或临时 MCP 客户端。脚本可处理已获取的数据；原生 MCP 工具不可用时，先说明具体失败原因。'
+      + '本 MCP 的 /local/* 在服务端直接执行文件、Bash、环境与桌面操作，不依赖扩展连接，无需 mcpClientId 或 connectionId。目录及读写执行权限统一由服务端 /config 管理，插件只读显示。文件、Bash、图片模板定位和磁盘查询需指定 GET /local 返回的 workspaceId，并向 HTTP 操作者授权；共用 HTTP 令牌的调用方共享同一身份。相对路径及 Bash 启动目录为所选授权目录，文件绝对路径和符号链接也不得越界；Bash 本身不是目录沙箱。'
       + '本地任务先 GET /local 获取支持的能力和链接，再 OPTIONS 具体路径获取参数，按声明的方法直接调用；无需经 /clients/{clientId}/arp 转发当前服务端的本地任务，该路径会先经过扩展再回到服务端执行，并受扩展权限管控。'
-      + '只有访问扩展资源才查询 GET /clients 并选择客户端；客户端绑定不改变 /local 的服务端归属。OPTIONS / 查看服务端资源目录。'
+      + '访问已接入的客户端可先 GET /clients 选择目标；客户端绑定不改变 /local 的服务端归属。OPTIONS / 查看服务端资源目录。'
+      + '管理扩展应用时，创建后或对已有应用经同一 /clients/{clientId}/arp 转发 GET /apps/{appId} 核对实际权限。仅在用户明确同意目标应用与具体权限变更后，按目标 OPTIONS /apps/{appId}/permissions 契约 PATCH 单项并重新 GET 核实，禁止自动恢复撤销项。'
+      + 'GET /clients 同时列出 WebSocket 扩展客户端（type=extension）和服务端配置的 HTTP MCP 客户端（type=mcp）。按 type 和返回的 links 选择路径；/clients/{clientId}/arp 只用于扩展，不能用于 http: 开头的 HTTP MCP 客户端。HTTP MCP 由服务端 Koishi 插件直接连接，不需要浏览器在线；先 GET /clients/{clientId}/tools 按需查看工具名称与 inputSchema，再 POST /clients/{clientId}/tools/{toolName}/calls 调用；此处 toolName 使用工具目录中的完整名称，body 为 {arguments:{...}}。扩展客户端只可使用已获授权的 HTTP MCP 连接。'
+      + '已知任务关键词时，使用 GET /clients/{clientId}/tools?q=关键词 筛选目录；q 按原始工具名、调用名称和描述做不区分大小写的子串匹配，多个关键词以空白分隔并按 URI 编码，任一命中即可，结果保留完整 schema。无匹配时调整关键词或省略 q 查看全部；扩展的 /connections/{connectionId}/clients/{clientId}/tools 同样支持 q。'
       + 'GET /bots 发现服务端平台消息账号；/bots/* 可独立配置账号、读取持久消息和发送消息，无需扩展在线。'
       + 'GET /devtools 发现 PostgreSQL、MySQL、Jira、Confluence、Jenkins、Redis、GitLab、SSH 和 S3 的已配置连接与操作；先 OPTIONS 具体操作路径，再 POST 并携带 profileId。PostgreSQL 使用 $1、$2，MySQL 使用 ? 参数占位符，query 只读、execute 写入。所有工具均为可选，连接和凭据在 /config 的研发工具页面按需添加，无需浏览器在线。'
       + deletionGuidance
       + '机器人消息支持标准 resources/subscribe 和 GET /mcp SSE 变更通知；可靠消费使用 POST /bots/accounts/{id}/pull 及 /bots/accounts/{id}/ack，服务端确认后推进进度。GET /bots/accounts/{id}/events 默认最近 50 条，用 after=0 从头分页。邮件专用 /bots/accounts/{id}/mail 支持 HTML、附件、抄送与密抄。'
-      + '用户要求直接使用「知识中已配置的 HTTP MCP」时，复用目标扩展的配置和认证：先 GET /clients 确认目标，再通过 POST /clients/{clientId}/arp 转发 {"method":"GET","request":{"uri":"/mcp-servers"}} 发现已配置服务器。'
+      + '仅当 HTTP MCP 配置保存在扩展的「知识」中时，复用目标扩展的配置和认证：先 GET /clients 确认 type=extension 的目标，再通过 POST /clients/{clientId}/arp 转发 {"method":"GET","request":{"uri":"/mcp-servers"}} 发现扩展内已配置的服务器。服务端配置的 type=mcp 客户端使用前述 /tools 路径。'
       + '在同一扩展内 GET /mcp-servers/{serverId}/tools 获取工具与 schemaHash，按任务选择工具；参数未知时 OPTIONS /mcp-servers/{serverId}/tools/{toolName}/calls，再 POST 该路径，body 包含 arguments 和 schemaHash，沿回执 operationUri 用 GET 读取最终结果。'
       + '这些扩展路径及返回链接均通过同一客户端转发，客户端、服务器和工具不明确时先查询，仍有歧义再询问用户；已有配置可用时直接执行用户任务，无需用户重复提供地址或密钥，也无需新增 MCP 配置。';
     this.toolDefinitions = arp.createToolDefinitions().filter(item => arp.METHODS.includes(item.name)).map(item => ({ ...item,
@@ -146,6 +154,7 @@ class PageAgentMCPServer {
       delete httpCredential.generatedToken;
       delete this.options.httpMcpBearerToken;
       this.startupDirectory = await fs.realpath(process.cwd()); this.shell = await discoverBash();
+      this.directoryGrants = new DirectoryGrants(this); await this.directoryGrants.init();
       this.environment = new EnvironmentInfo(this.serverId, this.shell, () => this.broadcastStatus(this.audit.available)); await this.environment.snapshot(true);
       const desktop = desktopCapabilities();
       const desktopSupported = Object.keys(desktop.supported).length > 0;
@@ -166,6 +175,8 @@ class PageAgentMCPServer {
       await this.bots.init();
       this.devtools = new DevToolsService(this);
       await this.devtools.init();
+      this.httpMcpClients = new HttpMcpClients(this);
+      await this.httpMcpClients.init();
       this.postgres = new PostgresService(this);
       this.serverArp = createServerArp(this); this.httpHandler = new McpHttpHandler(this);
       const host = this.options.host || process.env.PAGE_AGENT_HOST || '127.0.0.1';
@@ -179,7 +190,7 @@ class PageAgentMCPServer {
       this.httpServer = createHttpApi({ port: httpPort, host: httpHost,
         getMcpBearerTokenHash: () => this.httpBearerTokenHash,
         allowedOrigins: this.options.allowedHttpOrigins ?? process.env.PAGE_AGENT_HTTP_CORS_ORIGINS,
-        getExtensionClients: () => this.listExtensionClients(),
+        getClients: () => this.listClients(),
         handleBotHttp: createBotHttpApi(this.bots),
         handleConfigHttp: createConfigApi(this),
         onAuthenticationFailure: address => {
@@ -320,6 +331,7 @@ class PageAgentMCPServer {
         }
         this.clients.set(authenticated.clientId, record);
         record.local = createLocalConnection({ identity: authenticated, auth: this.auth, audit: this.audit, execution: this.execution,
+          directoryGrants: this.directoryGrants,
           environment: this.environment, capabilities: this.capabilities, startupDirectory: this.startupDirectory, shell: this.shell,
           seen: record.seen, reply: body => this.send(socket, body), validateParent: (parent, identity) => this.requestBroker.validateParent(parent, identity) });
       } catch (error) {
@@ -409,7 +421,7 @@ class PageAgentMCPServer {
   }
   broadcastStatus(available) {
     for (const record of this.clients.values()) this.send(record.socket, { type: 'server.status', audit: { available },
-      environmentRevision: this.environment ? this.environment.revision : 0 });
+      environmentRevision: this.environment ? this.environment.revision : 0, directoryRevision: this.directoryGrants?.revision || 1 });
   }
   withClientTarget(target, fn, options = {}) {
     const current = this.callContext.getStore() || {};
@@ -417,14 +429,16 @@ class PageAgentMCPServer {
   }
   resolveExtensionClient(selector) {
     if (!selector || typeof selector.clientId !== 'string' || !selector.clientId) contract.fail('TARGET_REQUIRED', '必须明确指定目标扩展 ID');
+    if (selector.clientId.startsWith('http:')) contract.fail('CLIENT_TYPE_MISMATCH', '目标是 HTTP MCP 客户端，不能使用扩展 ARP 转发；请 GET /clients/{clientId}/tools 查询工具，再 POST /clients/{clientId}/tools/{toolName}/calls 调用', 'INVALID_REQUEST');
     const client = this.clients.get(selector.clientId);
     if (!client || client.state !== 'ready' || client.socket.readyState !== WebSocket.OPEN) contract.fail('CONNECTION_NOT_READY', '目标扩展未就绪', 'TEMPORARILY_UNAVAILABLE');
     return client;
   }
   listExtensionClients() {
-    return [...this.clients.values()].map(item => ({ ...item.clientInfo, state: item.state, clientId: item.identity.clientId,
+    return [...this.clients.values()].map(item => ({ ...item.clientInfo, type: 'extension', transport: 'websocket', state: item.state, clientId: item.identity.clientId,
       lastSeenAt: item.lastSeenAt || null, pendingRequestCount: this.requestBroker.countForClient(item.identity.clientId) }));
   }
+  listClients(context = {}) { return [...this.listExtensionClients(), ...this.httpMcpClients.list(context)]; }
   arpFailure(error) {
     return arp.createErrorResponse(randomUUID(), arp.arpError(error.code || 'UPSTREAM_FAILED', error.message,
       { performed: error.performed || 'no', retryable: false, details: { ...(error.details || {}), reason: error.reason || error.code } }));
@@ -533,9 +547,10 @@ class PageAgentMCPServer {
     for (const key of Object.keys(value)) if (!(key === 'data' && value.type === 'image')) output[key] = this.stripInlineImageData(value[key]);
     if (value.type === 'image' && value.data) output.inlineData = true; return output;
   }
-  toolResult(envelope) {
+  toolResult(envelope, responseSnapshots) {
     const images = this.inlineImageContents(envelope); const projected = images.length ? this.stripInlineImageData(envelope) : envelope;
-    return { content: [{ type: 'text', text: JSON.stringify(projected) }].concat(images), structuredContent: projected,
+    const text = responseSnapshots?.get(projected) ?? JSON.stringify(projected);
+    return { content: [{ type: 'text', text }].concat(images), structuredContent: projected,
       isError: !isArpEnvelope(envelope) || envelope.status.code >= 400 };
   }
   close() {
@@ -555,6 +570,7 @@ class PageAgentMCPServer {
           this.archive ? this.archive.drain() : Promise.resolve(),
           this.bots ? this.bots.close() : Promise.resolve(),
           this.devtools ? this.devtools.close() : Promise.resolve(),
+          this.httpMcpClients ? this.httpMcpClients.close() : Promise.resolve(),
         ]);
         await Promise.all([closeListener(this.wsServer), closeListener(this.httpServer)]);
         if (this.audit) await this.audit.close();

@@ -80,6 +80,32 @@
 
 关闭或撤销授权、缩小范围、删除或导入应用时，后台请求取消失效任务，已经执行的操作不回滚。
 
+### 通过 MCP 调整单项模块权限
+
+只有外部 HTTP MCP 操作者能转发权限变更请求，每次限自建应用的一项模块权限。目标连接须允许读取、创建／修改、执行及所授模块涉及的操作。内置应用和 SDK 开关在配置中心管理。
+
+只读页面或元素用 `page.read`。调用 `POST /page/javascript-executions` 须指定目标 `tabId`，即使在隔离环境只读执行也需 `page.javascript`。该权限默认关闭，**授予后也允许写入**。
+
+用 `POST /clients/{clientId}/arp` 向同一扩展转发请求，不同请求使用独立的外层幂等键：
+
+1. 从 `GET /apps` 或创建结果取得 `appId`。用 `GET /apps/{appId}` 核对应用名和 `permissions`：`resources` 是已授权项，`resourceCatalog` 是可选项。`enabled` 为 `false` 时不能授予权限。
+2. 说明风险，取得用户对该应用及该项变更的明确同意后，提交 `PATCH` 并设 `confirmed: true`。撤销时设 `granted: false`。
+3. 用 `GET /apps/{appId}/permissions` 核实授权和代次。变更立即作用于草稿和发布版。发生版本或代次冲突时，重新读取并确认用户意图。
+
+例如，授予 `page.javascript` 时，按下例填写外层 `body`，将应用 ID、`primary.etag`、`permissions.generation` 和幂等键换成实际值：
+
+```json
+{
+  "method": "PATCH",
+  "request": {
+    "uri": "/apps/{appId}/permissions",
+    "preconditions": { "ifMatch": "\"应用版本\"" },
+    "idempotencyKey": "本次授权的唯一幂等键",
+    "patch": { "generation": 7, "resource": "page.javascript", "granted": true, "confirmed": true }
+  }
+}
+```
+
 ## 源码、主题与组件
 
 `GET /apps/capabilities` 返回源码 schema、SDK 接口、权限目录、限制及默认 UI 模板。完整 `code` 对象包含：
@@ -197,7 +223,7 @@ SDK 通知数据、Run、权限、源码及连接变化。
 - 不支持的工具、操作或额外字段会显示错误；单行输入工具拒绝多行文本。启动参数只应用一次。
 - 接收后按工具的实时或手动模式处理，选项可在页面调整；未传参数时显示默认页面。
 
-打开接口返回标签页信息。需要计算结果时使用 [ARP 离线计算](./Page-Agent-09-ARP工具调用.md#离线计算)；多步计算可将上一步的 `primary.data.value` 传入下一步，再把最终文本带入页面，结构化值先转成 JSON 字符串。
+打开接口只返回标签页信息。多步计算请用 [ARP 内置工具](./Page-Agent-09-ARP工具调用.md#内置工具)，将 `primary.data.value` 传给下一步。传入页面前将结构化值转成 JSON 字符串。
 
 调用 `POST /apps/app_developer_utils/open` 打开 Developer Utils 解码页并传入 Base64 文本：
 
@@ -266,6 +292,7 @@ ARP 路径返回资源表示；浏览器访问地址加载应用页面。完整�
 | `GET /apps/dependency?uri=...` | 依赖内容及指纹 |
 | `GET /apps/{appId}` | 摘要、权限和访问链接 |
 | `PATCH /apps/{appId}` | 修改名称、别名、图标或描述，立即生效 |
+| `GET`、`PATCH /apps/{appId}/permissions` | 读取权限和应用 ETag，或[通过 MCP 调整单项模块权限](#通过-mcp-调整单项模块权限) |
 | `DELETE /apps/{appId}` | 删除应用及数据 |
 | `GET /apps/{appId}/draft`、`GET /apps/{appId}/published` | 完整源码 |
 | `GET /apps/{appId}/{slot}/{field}` | 读取或搜索单个源码字段，slot 为 `draft` 或 `published` |
@@ -399,13 +426,14 @@ Agent 写入前先读取 `/apps` 或目标应用，再完整读取 `/knowledge/b
 
 内置应用及随包提供的 Flow、FlowGroup、Script、PageSource 依赖自动安装。知识、助手、模型服务和连接需由本机提供匹配的 ID 与指纹；ID 或别名冲突时保留已有应用。
 
-声明默认权限的内置应用在首次安装或尚未完成权限初始化时应用包内默认值；未声明时 SDK 默认关闭，模块权限为空。普通导入不会自动采用这些授权。
+内置应用按随包声明授权，普通导入和副本不自动获权。更新时保留业务数据和已记录的关闭、撤销选择，旧 SDK 会话失效。无法确认是否已初始化且无撤销记录时，按声明补齐权限。
 
-完成权限初始化后，内置包更新替换源码和主题，保留业务数据和用户授权，旧 SDK 会话失效。包更新或系统默认值扩展不会自动扩大授权，可通过「重置为默认权限」采用当前默认值。
+在「应用权限」中只能恢复声明范围内的权限。外部连接仍需配对、认证和操作确认。
 
 | 应用 | 功能与默认权限 |
 | --- | --- |
-| [开发者工具箱](../builtin-apps/developer-tools/README.md)、[Developer Utils](../builtin-apps/developer-utils/README.md) | 离线计算工具；默认开启 SDK、四项应用数据与绑定动作范围及系统默认模块权限，包含 `utilities.read`、`utilities.execute`。 |
+| [开发者工具箱](../builtin-apps/developer-tools/README.md) | 开启 SDK，读写常用工具配置，授予 `utilities.read`、`utilities.execute` 和 `plugins.execute`。只读插件工具仍需插件和服务端授权。 |
+| [Developer Utils](../builtin-apps/developer-utils/README.md) | 开启 SDK，本地加载目录，仅授予 `utilities.execute`。 |
 | [GitLab 批量操作](../builtin-apps/gitlab-tools/README.md) | 支持指定站点，使用浏览器登录态或访问令牌认证；提供批量合并请求、Cherry-pick、MR 标题反查分支和接口搜索过滤。默认仅启用 SDK 配置数据读写，访问受扩展站点权限限制；认证配置和选择记住的令牌作为业务数据保存在本机，不随副本复制；应用导出及全量备份会剔除连接配置中的令牌。 |
 
 工具应用通过 `/utilities` 计算，复制或导出包含应用自有 JS/CSS 和主题，不包含扩展算法库；运行环境需提供该能力。

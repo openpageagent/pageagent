@@ -240,8 +240,11 @@
       var priority = validatePriority(input.priority === undefined ? record.priority : input.priority);
       var revision = record.revision + 1;
       var settings = Object.assign({}, saved[id], { enabled: input.enabled, priority: priority, config: config, revision: revision, error: '' });
-      if (settings.definition) settings.definition = withMessagingPermissions(Object.assign({}, settings.definition, { enabled: input.enabled, priority: priority, config: config }), context);
-      var manifest = settings.definition ? root.PageAgentUserPlugin.manifest(settings.definition, userOptions) : record.manifest;
+      var manifest = record.manifest;
+      if (manifest.source === 'user' && settings.definition) {
+        settings.definition = withMessagingPermissions(Object.assign({}, settings.definition, { enabled: input.enabled, priority: priority, config: config }), context);
+        manifest = root.PageAgentUserPlugin.manifest(settings.definition, userOptions);
+      }
       var next = Object.assign({}, saved, { [id]: settings });
       await options.storageArea.set({ [storageKey]: next });
       saved = next; unload(record); record.manifest = manifest; record.enabled = input.enabled; record.priority = priority; record.config = config; record.revision = revision; load(record);
@@ -284,13 +287,13 @@
       definition: async function (id) {
         var record = get(id);
         return Object.assign(summary(record, true), { config: JSON.parse(JSON.stringify(record.config)),
-          definition: saved[id] && saved[id].definition ? Object.assign(JSON.parse(JSON.stringify(saved[id].definition)), { priority: record.priority }) : await builtinDefinition(record) });
+          definition: record.manifest.source === 'user' && saved[id]?.definition ? Object.assign(JSON.parse(JSON.stringify(saved[id].definition)), { priority: record.priority }) : await builtinDefinition(record) });
       },
       saveDefinition: function (id, input, context) { return mutate(function () { return saveDefinition(id, input, context); }); },
       copy: function (id, input, context) { return mutate(async function () {
         var record = get(id);
         if (input.revision !== record.revision) throw root.AgentResourceProtocol.arpError('PRECONDITION_FAILED', '插件已变化，请重新读取');
-        var definition = saved[id] && saved[id].definition;
+        var definition = record.manifest.source === 'user' && saved[id]?.definition;
         if (!definition) definition = await builtinDefinition(record);
         return saveDefinition(null, Object.assign({}, definition, { id: input.id, name: input.name, enabled: false, priority: record.priority, config: record.config }), context);
       }); },

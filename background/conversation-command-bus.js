@@ -36,6 +36,9 @@
         tabId: 0, windowId: 0, incognito: sender.incognito === true,
       };
       if (sender.assistantInvocationKind) mcpSurface.assistantInvocationKind = text(sender.assistantInvocationKind);
+      if (mcpSurface.assistantInvocationKind === 'runAssistant' && sender.localCallerContext?.nativeFlow === true) {
+        mcpSurface.localCallerContext = { nativeFlow: true };
+      }
       return mcpSurface;
     }
     if (chromeApi && chromeApi.runtime && sender.id && sender.id !== chromeApi.runtime.id) {

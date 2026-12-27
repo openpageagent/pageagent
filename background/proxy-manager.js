@@ -1,6 +1,7 @@
 // Proxy Manager — one browser proxy configuration, with flow rules before the system default.
 (function attachProxyManager(root, factory) {
   root.ProxyManager = factory();
+  if (typeof module === 'object' && module.exports) module.exports = root.ProxyManager;
 })(globalThis, function () {
   var PROXY_PAC_TYPES = { http: 'PROXY', https: 'HTTPS', socks4: 'SOCKS', socks5: 'SOCKS5' };
 
@@ -13,7 +14,7 @@
     try { url = new URL(urlText); }
     catch (_) { throw new Error('代理服务器格式无效，应为 host:port 或 scheme://host:port'); }
     var scheme = url.protocol.slice(0, -1).toLowerCase();
-    if (!PROXY_PAC_TYPES[scheme]) throw new Error('不支持的代理协议（支持 http/https/socks4/socks5）');
+    if (!Object.prototype.hasOwnProperty.call(PROXY_PAC_TYPES, scheme)) throw new Error('不支持的代理协议（支持 http/https/socks4/socks5）');
     if (url.username || url.password || urlText.split('/')[2].indexOf('@') !== -1) {
       throw new Error('请在代理用户名和密码字段填写认证信息');
     }
@@ -88,6 +89,7 @@
     var sessionRules = {};
     var opQueue = Promise.resolve();
     var settingsApi = globalThis.PageAgentSystemSettings;
+    var browserProxy = deps.browserProxy ? settingsApi.normalize(deps.browserProxy) : null;
     var systemProxy = null;
     var systemProxyServer = null;
     var systemProxySignature = null;
@@ -223,6 +225,23 @@
       });
     }
 
+    function readIncognitoAccess() {
+      return new Promise(function (resolve) {
+        var extensionApi = chromeApi.extension;
+        if (!extensionApi || typeof extensionApi.isAllowedIncognitoAccess !== 'function') {
+          resolve(null);
+          return;
+        }
+        try {
+          extensionApi.isAllowedIncognitoAccess(function (allowed) {
+            resolve(chromeApi.runtime.lastError ? null : allowed === true);
+          });
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    }
+
     function readStatus() {
       return new Promise(function (resolve, reject) {
         if (!chromeApi.proxy || !chromeApi.proxy.settings) {
@@ -238,13 +257,17 @@
             reject(new Error('浏览器未返回代理状态'));
             return;
           }
-          resolve({
-            levelOfControl: details.levelOfControl,
-            controlledByThisExtension: details.levelOfControl === 'controlled_by_this_extension',
-            mode: details.value && details.value.mode || '',
-            scope: proxyScope,
-            systemProxyServer: systemProxyServer || '',
-            activeRules: collectRules().length,
+          readIncognitoAccess().then(function (incognitoAllowed) {
+            resolve({
+              levelOfControl: details.levelOfControl,
+              controlledByThisExtension: details.levelOfControl === 'controlled_by_this_extension',
+              mode: details.value && details.value.mode || '',
+              scope: proxyScope,
+              systemProxyServer: systemProxyServer || '',
+              environmentProxy: !!browserProxy,
+              incognitoAllowed: incognitoAllowed,
+              activeRules: collectRules().length,
+            });
           });
         });
       });
@@ -272,24 +295,27 @@
       });
     }
 
-    async function applySystemSettings(settings) {
-      var server = settings.proxyServer;
-      var signature = JSON.stringify(settingsApi.PROXY_FIELDS.map(function (key) { return settings[key]; }));
-      if (signature === systemProxySignature) return;
+    function parseSystemProxy(settings) {
       var hostPatterns = parseHostList(settings.proxyHostPatterns, '匹配域名', false);
       var bypassList = parseHostList(settings.proxyBypassList, '绕过域名', true);
-      var parsed = server ? parseProxyServer(server) : null;
+      var parsed = settings.proxyServer ? parseProxyServer(settings.proxyServer) : null;
       if (parsed) {
         parsed.authCredentials = parseAuthentication(parsed, settings.proxyUsername, settings.proxyPassword);
         parsed.hostPatterns = hostPatterns.length ? hostPatterns : ['*'];
         parsed.bypassList = bypassList;
         parsed.proxyPacValue = parsed.pacValue;
       }
+      return parsed;
+    }
+
+    async function applySystemSettings(settings) {
+      var signature = JSON.stringify(settingsApi.PROXY_FIELDS.map(function (key) { return settings[key]; }));
+      if (signature === systemProxySignature) return;
       var previous = systemProxy;
-      systemProxy = parsed;
+      systemProxy = parseSystemProxy(settings);
       try {
         await applyCurrentRules('system_settings');
-        systemProxyServer = server;
+        systemProxyServer = settings.proxyServer;
         systemProxySignature = signature;
       } catch (error) {
         systemProxy = previous;
@@ -301,7 +327,9 @@
 
     function sync() {
       return enqueue(async function () {
-        var settings = await settingsApi.load(chromeApi.storage.local, chromeApi.runtime);
+        var settings = browserProxy || (deps.incognito
+          ? settingsApi.normalize()
+          : await settingsApi.load(chromeApi.storage.local, chromeApi.runtime));
         await applySystemSettings(settings);
         return settings;
       });
@@ -311,6 +339,10 @@
       return enqueue(async function () {
         var previous = await settingsApi.load(chromeApi.storage.local, chromeApi.runtime);
         var next = settingsApi.normalize(value);
+        if (browserProxy || deps.incognito) {
+          if (settingsApi.PROXY_FIELDS.some(function (key) { return previous[key] !== next[key]; })) parseSystemProxy(next);
+          return deps.saveSettings(next);
+        }
         try {
           await applySystemSettings(next);
           return await deps.saveSettings(next);

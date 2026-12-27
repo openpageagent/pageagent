@@ -133,7 +133,15 @@
         // 绑定完成并恢复运行选择后再加载数据，避免 sidepanel 重开时清空下拉框。
         loadRunTargetSelection(function () {
           requestState();
-          Promise.resolve(sessionController.refreshSessions()).then(requestFlowList, requestFlowList);
+          Promise.resolve(sessionController.refreshSessions()).then(function (result) {
+            var flowSnapshot = result.flow;
+            if (flowSnapshot && flowSnapshot.accepted && flowSnapshot.sessions.some(function (session) {
+              return session.status === 'running';
+            })) {
+              $('tab-flows').click();
+            }
+            return requestFlowList();
+          }, requestFlowList);
           refreshPageReadiness();
         });
       });

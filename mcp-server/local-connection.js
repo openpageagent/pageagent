@@ -11,7 +11,7 @@ const { LIMITS } = contract;
 
 function denied(reason, code = 'FORBIDDEN') { contract.fail(reason, reason, code); }
 function createLocalConnection(options) {
-  const { identity, reply, auth, audit, execution, environment, capabilities, startupDirectory, shell } = options;
+  const { identity, reply, auth, audit, execution, environment, capabilities, startupDirectory, shell, directoryGrants } = options;
   let snapshot = null, signature = '', queue = Promise.resolve(), closed = false, configuring = 0, configurationRecorded = false;
   const seen = options.seen || new Set(); const settled = new Map();
   const sameSession = item => item.identity.transportSessionId === identity.transportSessionId;
@@ -25,45 +25,52 @@ function createLocalConnection(options) {
     executor: { ...environment.base.executor, pid: null }, operation: contract.resultTarget(message).operation || ['hello', 'local.configure', 'environment.get', 'mail.send'].includes(message.type) && message.type || 'invalid',
     policyRevision: 1, grantRevision: contract.resultTarget(message).grantRevision };
   };
+  function refreshGrants() {
+    if (!snapshot) return;
+    const current = directoryGrants.forClient(identity.clientId);
+    for (const workspace of snapshot.workspaces) {
+      const grant = current.workspaces.find(item => item.id === workspace.id);
+      for (const permission of Object.keys(workspace.effectivePermissions)) {
+        if (!grant || grant.path !== workspace.configuredPath || grant.resolvedPath !== workspace.resolvedPath || !grant.permissions[permission]) workspace.effectivePermissions[permission] = false;
+      }
+    }
+    execution.cancelWhere(item => {
+      if (!sameSession(item) || !item.workspaceId) return false;
+      const workspace = snapshot.workspaces.find(value => value.id === item.workspaceId);
+      const permission = contract.DIRECTORY_OPERATIONS[item.operation];
+      return !workspace || (permission ? !workspace.effectivePermissions[permission] : !Object.values(workspace.effectivePermissions).some(Boolean));
+    }, 'grant_revoked');
+  }
   function configure(message) {
     contract.configure(message);
     configuring += 1;
+    refreshGrants();
     // A reduction takes effect before filesystem checks or durable expansion records.
     if (snapshot && message.grantRevision > snapshot.acceptedRevision) {
       if (!message.desktopEnabled) snapshot.desktopEnabled = false;
-      snapshot.workspaces.forEach(old => {
-        const requested = message.workspaces.find(item => item.id === old.id);
-        for (const permission of Object.keys(old.effectivePermissions)) {
-          if (!requested || !requested.permissions[permission] || (requested.kind === 'custom' && requested.path !== old.configuredPath)) old.effectivePermissions[permission] = false;
-        }
-      });
       execution.cancelWhere(item => {
         if (!sameSession(item)) return false;
-        if (OPERATIONS[item.operation] && OPERATIONS[item.operation].desktop && !snapshot.desktopEnabled) return true;
-        if (!item.workspaceId) return false;
-        const workspace = snapshot.workspaces.find(value => value.id === item.workspaceId);
-        const permission = contract.DIRECTORY_OPERATIONS[item.operation];
-        return !workspace || (permission ? !workspace.effectivePermissions[permission] : !Object.values(workspace.effectivePermissions).some(Boolean));
+        return OPERATIONS[item.operation] && OPERATIONS[item.operation].desktop && !snapshot.desktopEnabled;
       }, 'grant_revoked');
     }
     const work = queue.then(async () => {
       contract.configure(message); await auth.assertActive(identity);
-      const nextSignature = JSON.stringify([message.grantRevision, message.desktopEnabled, message.workspaces]);
+      const grants = directoryGrants.forClient(identity.clientId);
+      const nextSignature = JSON.stringify([message.grantRevision, message.desktopEnabled, grants.revision]);
       if (snapshot && message.grantRevision < snapshot.acceptedRevision) denied('GRANT_REVISION_CHANGED', 'AUTHORIZATION_CHANGED');
-      if (snapshot && message.grantRevision === snapshot.acceptedRevision) {
+      if (snapshot && message.grantRevision === snapshot.acceptedRevision && grants.revision === snapshot.directoryRevision) {
         if (signature !== nextSignature) denied('GRANT_REVISION_CONFLICT', 'RESOURCE_CONFLICT');
         return publicSnapshot(snapshot, configurationRecorded);
       }
-      const workspaces = await Promise.all(message.workspaces.map(async workspace => {
-        const item = { id: workspace.id, kind: workspace.kind, configuredPath: workspace.path || startupDirectory,
+      const workspaces = await Promise.all(grants.workspaces.map(async workspace => {
+        const item = { id: workspace.id, kind: workspace.kind, alias: workspace.alias, configuredPath: workspace.path,
           resolvedPath: null, state: 'invalid', reason: null, effectivePermissions: contract.closedPermissions() };
         try {
           contract.workspacePath(item.configuredPath, process.platform === 'win32' ? 'win32' : 'posix');
           item.resolvedPath = await fs.realpath(item.configuredPath);
           if (!(await fs.stat(item.resolvedPath)).isDirectory()) throw new Error('NOT_DIRECTORY');
           item.state = 'ready'; item.effectivePermissions = { ...workspace.permissions };
-          const previous = snapshot && snapshot.workspaces.find(old => old.id === workspace.id);
-          if (previous && previous.resolvedPath && previous.resolvedPath !== item.resolvedPath) {
+          if (workspace.resolvedPath !== item.resolvedPath) {
             item.state = 'changed'; item.reason = 'WORKSPACE_CHANGED'; item.effectivePermissions = contract.closedPermissions();
           }
         } catch (_) { item.reason = 'WORKSPACE_INVALID'; }
@@ -75,7 +82,7 @@ function createLocalConnection(options) {
           item.state = 'invalid'; item.reason = 'DUPLICATE_ROOT'; item.effectivePermissions = contract.closedPermissions();
         }
       }
-      const next = { acceptedRevision: message.grantRevision, workspaces,
+      const next = { acceptedRevision: message.grantRevision, directoryRevision: grants.revision, workspaces,
         desktopEnabled: message.desktopEnabled && capabilities.desktop.supported };
       const expanded = next.desktopEnabled && !(snapshot && snapshot.desktopEnabled)
         || workspaces.some(item => {
@@ -83,11 +90,11 @@ function createLocalConnection(options) {
           return Object.keys(item.effectivePermissions).some(key => item.effectivePermissions[key] && (!old || old.resolvedPath !== item.resolvedPath || !old.effectivePermissions[key]));
         });
       const auditContext = { ...context(message), parameters: { previousRevision: snapshot ? snapshot.acceptedRevision : null,
-        nextRevision: next.acceptedRevision, desktopEnabled: next.desktopEnabled,
+        nextRevision: next.acceptedRevision, directoryRevision: grants.revision, desktopEnabled: next.desktopEnabled,
         permissions: workspaces.map(item => ({ id: item.id, ...audit.parameters('workspace', { path: item.resolvedPath }), permissions: item.effectivePermissions })) } };
       if (expanded) await audit.write('execution.intent', { ...auditContext, parameters: undefined });
       await auth.assertActive(identity); if (closed) denied('CONNECTION_NOT_READY', 'TEMPORARILY_UNAVAILABLE');
-      if (snapshot && message.grantRevision <= snapshot.acceptedRevision) denied('GRANT_REVISION_CHANGED', 'AUTHORIZATION_CHANGED');
+      if (grants.revision !== directoryGrants.revision || snapshot && message.grantRevision < snapshot.acceptedRevision) denied('GRANT_REVISION_CHANGED', 'AUTHORIZATION_CHANGED');
       execution.cancelWhere(item => {
         if (!sameSession(item)) return false;
         if (OPERATIONS[item.operation] && OPERATIONS[item.operation].desktop && !next.desktopEnabled) return true;
@@ -106,8 +113,8 @@ function createLocalConnection(options) {
     queue = completed.catch(() => {}); return completed;
   }
   function publicSnapshot(value, recorded) {
-    return { acceptedRevision: value.acceptedRevision, desktopEnabled: value.desktopEnabled, audit: { recorded },
-      workspaces: value.workspaces.map(({ configuredPath, ...workspace }) => workspace) };
+    return { acceptedRevision: value.acceptedRevision, directoryRevision: value.directoryRevision, desktopEnabled: value.desktopEnabled, audit: { recorded },
+      workspaces: value.workspaces.map(({ configuredPath, ...workspace }) => ({ ...workspace, path: configuredPath })) };
   }
   async function authorize(message, admitted = false) {
     const rules = ['session.authenticated', 'credential.active'];
@@ -115,6 +122,7 @@ function createLocalConnection(options) {
     await auth.assertActive(identity);
     rules.push('target.current', 'platform.supported', 'server.allow_implemented');
     if (closed || !snapshot) denied('CONNECTION_NOT_READY', 'TEMPORARILY_UNAVAILABLE');
+    if (snapshot.directoryRevision !== directoryGrants.revision) denied('GRANT_REVISION_CHANGED', 'AUTHORIZATION_CHANGED');
     if (configuring && !admitted) denied('GRANT_REVISION_CHANGED', 'AUTHORIZATION_CHANGED');
     if (message.grantRevision !== undefined && !admitted && message.grantRevision !== snapshot.acceptedRevision) denied('GRANT_REVISION_CHANGED', 'AUTHORIZATION_CHANGED');
     let workspace;
@@ -209,7 +217,7 @@ function createLocalConnection(options) {
           durationMs: 0, effectiveTimeoutMs: null, termination: 'not_started', stopReason: null, stopReasonAssurance: null } }) });
     }
   }
-  return { configure, handle, context, getSnapshot: () => snapshot,
+  return { configure, handle, context, refreshGrants, getSnapshot: () => snapshot,
     close: (reason = 'disconnect') => { closed = true; execution.cancelWhere(sameSession, reason); } };
 }
 module.exports = { createLocalConnection };

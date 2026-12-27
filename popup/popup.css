@@ -76,7 +76,7 @@ button:disabled { opacity: 0.55; cursor: wait; }
   font-weight: 600;
   animation: release-pulse 1.8s ease-in-out infinite;
 }
-#open-sidepanel > span, #open-options > span { white-space: nowrap; }
+#open-sidepanel > span, #open-conversation > span, #open-options > span { white-space: nowrap; }
 .menu-item > kbd { min-width: 0; margin-left: auto; overflow: hidden; color: #6c7779; font: inherit; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 hr { margin: 5px 8px; border: 0; border-top: 1px solid rgba(0, 40, 40, 0.09); }
 @keyframes menu-enter {

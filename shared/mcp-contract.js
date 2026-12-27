@@ -22,6 +22,10 @@
     auditTotalBytes: 104857600, auditRetainMs: 2592000000 });
   var DIRECTORY_OPERATIONS = Object.freeze({ read: 'read', grep: 'read', write: 'write',
     delete: 'write', bash: 'execute', locate: 'read' });
+  var HTTP_MCP_TOOL_LIST_QUERY = Object.freeze({ type: 'object', properties: {
+    q: { type: 'string', maxLength: 1000,
+      description: '按工具原始名称、调用名称或描述做不区分大小写的子串匹配；多个关键词以空白分隔，任一命中即可。省略或全空白返回全部工具，结果保留完整 schema。' },
+  }, additionalProperties: false });
   var DESKTOP_OPERATIONS = Object.freeze(['keyboard', 'mouse', 'clipboard', 'screenshot', 'application', 'window']);
   // One catalog drives raw CDP discovery, validation and remote authorization.
   var CDP_COMMAND_PERMISSIONS = Object.freeze({
@@ -54,11 +58,11 @@
   var FRAME_FIELDS = Object.freeze({
     hello: ['protocol', 'clientInfo', 'serverName', 'version', 'platform', 'startupWorkingDirectory', 'capabilities', 'environment'],
     'local.configure': ['grantRevision', 'desktopEnabled', 'workspaces'],
-    'local.configured': ['ok', 'acceptedRevision', 'workspaces', 'desktopEnabled', 'error', 'audit'],
+    'local.configured': ['ok', 'acceptedRevision', 'directoryRevision', 'workspaces', 'desktopEnabled', 'error', 'audit'],
     'local.call': ['grantRevision', 'workspaceId', 'workingDirectory', 'operation', 'input', 'caller'],
     'local.result': ['ok', 'operation', 'workspaceId', 'workingDirectory', 'grantRevision', 'result', 'error', 'receipt', 'execution', 'audit'],
     'local.cancel': ['reason'], 'local.cancel.ack': ['status'], heartbeat: ['sentAt'],
-    'server.status': ['audit', 'environmentRevision'],
+    'server.status': ['audit', 'environmentRevision', 'directoryRevision'],
     'bot.event': ['event'],
     'environment.get': ['scope', 'refresh', 'caller', 'workspaceId', 'workingDirectory', 'grantRevision'],
     'environment.result': ['ok', 'scope', 'data', 'error', 'audit'],
@@ -305,6 +309,7 @@
     if (value.type === 'heartbeat' && (!Number.isFinite(value.sentAt) || value.sentAt < 0)) fail('INVALID_HEARTBEAT');
     if (value.type === 'server.status') {
       fields(value.audit, ['available'], ['available']); if (typeof value.audit.available !== 'boolean' || !Number.isSafeInteger(value.environmentRevision) || value.environmentRevision < 0) fail('INVALID_STATUS');
+      if (!Number.isSafeInteger(value.directoryRevision) || value.directoryRevision < 1) fail('INVALID_STATUS');
     }
     if (value.type === 'bot.event') {
       var eventFields = ['id', 'accountId', 'platform', 'selfId', 'userId', 'channelId', 'guildId', 'messageId', 'text', 'direct', 'timestamp'];
@@ -362,10 +367,12 @@
         ['startedAt', 'finishedAt'].forEach(function (name) { if (execution[name] !== null && (typeof execution[name] !== 'string' || !Number.isFinite(Date.parse(execution[name])))) fail('INVALID_EXECUTION_TIME'); });
       }
       if (value.type === 'local.configured' && value.ok) {
-        if (!Number.isSafeInteger(value.acceptedRevision) || value.acceptedRevision < 1 || typeof value.desktopEnabled !== 'boolean' || !Array.isArray(value.workspaces) || value.workspaces.length > LIMITS.workspaces) fail('INVALID_CONFIGURATION');
+        if (!Number.isSafeInteger(value.acceptedRevision) || value.acceptedRevision < 1 || !Number.isSafeInteger(value.directoryRevision) || value.directoryRevision < 1
+          || typeof value.desktopEnabled !== 'boolean' || !Array.isArray(value.workspaces) || value.workspaces.length > LIMITS.workspaces) fail('INVALID_CONFIGURATION');
         var workspaceIds = new Set();
         value.workspaces.forEach(function (workspace) {
-          fields(workspace, ['id', 'kind', 'resolvedPath', 'state', 'reason', 'effectivePermissions'], ['id', 'kind', 'resolvedPath', 'state', 'reason', 'effectivePermissions']);
+          fields(workspace, ['id', 'kind', 'alias', 'path', 'resolvedPath', 'state', 'reason', 'effectivePermissions'], ['id', 'kind', 'alias', 'path', 'resolvedPath', 'state', 'reason', 'effectivePermissions']);
+          alias(workspace.alias); workspacePath(workspace.path);
           id(workspace.id); if (workspaceIds.has(workspace.id)) fail('DUPLICATE_WORKSPACE'); workspaceIds.add(workspace.id);
           if (workspace.kind !== (workspace.id === 'startup' ? 'startup' : 'custom')) fail('INVALID_WORKSPACE_KIND'); nullableText(workspace.reason, 200);
           if (workspace.resolvedPath !== null) workspacePath(workspace.resolvedPath);
@@ -458,6 +465,7 @@
     return null;
   }
   return Object.freeze({ LIMITS: LIMITS, DIRECTORY_OPERATIONS: DIRECTORY_OPERATIONS, DESKTOP_OPERATIONS: DESKTOP_OPERATIONS,
+    HTTP_MCP_TOOL_LIST_QUERY: HTTP_MCP_TOOL_LIST_QUERY,
     CDP_COMMAND_PERMISSIONS: CDP_COMMAND_PERMISSIONS,
     CONFIGURATION: CONFIGURATION, configurationCompatibility: configurationCompatibility,
     TRANSPORT: 'page-agent/2', AUTH: 'auth/1', PAIRING: 'v1', LOCAL: 'local/2', record: record, own: own, fail: fail,

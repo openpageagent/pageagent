@@ -33,6 +33,8 @@ function createServerArp(server) {
   }
   function describeLocal() {
     return { serverId: server.serverId, serverName: server.serverName, workingDirectory: server.startupDirectory,
+      fileAccess: 'client-directory-grants', clientId: 'http:operator',
+      ...server.directoryGrants.forClient('http:operator'),
       authorization: 'http-bearer', capabilities: { ...server.capabilities, audit: { ...server.capabilities.audit, available: server.audit.available } },
       links: [
         { rel: 'environment', href: '/local/environment', method: 'GET' },
@@ -42,21 +44,32 @@ function createServerArp(server) {
           .map(name => ({ rel: name, href: '/local/' + name, method: 'POST' })),
       ] };
   }
-  async function runLocal(name, input, context) {
+  async function runLocal(name, input, context, targetBinding) {
     if (context.sourceIdentity) throw arp.arpError('FORBIDDEN', 'WebSocket 本地操作请使用已授权的 local.call', { performed: 'no' });
     const environmental = name === 'environment' || name === 'disk';
-    const directory = server.startupDirectory;
     const identity = { clientId: 'http:operator', transportSessionId: context.sessionId };
     const requestId = randomUUID();
-    const workspace = { id: 'startup', resolvedPath: directory };
     const directoryScoped = name === 'disk' || contract.own(contract.DIRECTORY_OPERATIONS, name);
+    const workspace = directoryScoped ? server.directoryGrants.authorize(identity.clientId, input.workspaceId, name) : null;
+    const directory = workspace ? workspace.resolvedPath : server.startupDirectory;
+    const directoryRevision = server.directoryGrants.revision;
+    if (targetBinding && targetBinding.directoryRevision !== directoryRevision) {
+      throw arp.arpError('AUTHORIZATION_CHANGED', '目录授权已变化，请重新发现目录', { performed: 'no' });
+    }
+    function authorizeDirectory() {
+      if (!workspace) return;
+      const current = server.directoryGrants.authorize(identity.clientId, input.workspaceId, name);
+      if (current.path !== workspace.path || current.resolvedPath !== directory) {
+        throw arp.arpError('DEPENDENCY_CHANGED', '授权目录已变化，请重新发现目录', { performed: 'no' });
+      }
+    }
     const auditContext = { transportSessionId: context.sessionId, requestId, parentRequest: context.parentRequest || null,
       principal: { transport: 'http', id: 'http:operator', clientId: null, pairingId: null },
       caller: { kind: 'external', actorId: 'http:operator', conversationId: context.conversationId, runId: null },
       callerAssurance: 'server_verified', executor: { ...server.environment.base.executor, pid: null },
-      operation: name, decision: 'allow', ruleIds: ['session.authenticated', 'http.operator', 'platform.supported'],
-      policyRevision: 1, grantRevision: null, workspaceId: directoryScoped ? 'startup' : null,
-      resolvedPath: directoryScoped ? directory : null, parameters: server.audit.parameters(name, input, server.shell) };
+      operation: name, decision: 'allow', ruleIds: ['session.authenticated', 'http.operator', 'platform.supported', ...(workspace ? ['workspace.' + (contract.DIRECTORY_OPERATIONS[name] || 'authorized')] : [])],
+      policyRevision: 1, grantRevision: directoryRevision, workspaceId: workspace?.id || null,
+      configuredPath: workspace?.path || null, resolvedPath: workspace ? directory : null, parameters: server.audit.parameters(name, input, server.shell) };
     const timeoutMs = environmental ? LIMITS.sampleTimeoutMs : name === 'bash' ? input.timeoutMs || LIMITS.bashDefaultTimeoutMs
       : OPERATIONS[name].desktop ? LIMITS.desktopTimeoutMs : LIMITS.fileTimeoutMs;
     const pending = server.execution.run({ identity, requestId, operation: name, workspaceId: auditContext.workspaceId,
@@ -67,8 +80,9 @@ function createServerArp(server) {
         if (OPERATIONS[name] && OPERATIONS[name].desktop && input.action && !server.capabilities.desktop.actions[name].includes(input.action)) {
           throw arp.arpError('UNSUPPORTED_CAPABILITY', '服务端不支持此桌面动作', { performed: 'no' });
         }
-        if (directoryScoped && (await fs.realpath(directory) !== directory || !(await fs.stat(directory)).isDirectory())) {
-          throw arp.arpError('DEPENDENCY_CHANGED', '服务端工作目录已变化', { performed: 'no' });
+        authorizeDirectory();
+        if (workspace && (await fs.realpath(workspace.path) !== directory || !(await fs.stat(directory)).isDirectory())) {
+          throw arp.arpError('DEPENDENCY_CHANGED', '授权目录的实际路径已变化，请检查服务端目录配置', { performed: 'no' });
         }
         const inputPath = input.path || input.templatePath;
         if (inputPath) {
@@ -77,8 +91,12 @@ function createServerArp(server) {
           auditContext.targetPath = name === 'delete' ? path.join(checked, path.basename(target)) : checked;
         }
       },
-      execute: signal => name === 'environment' ? server.environment.server(input.refresh)
-        : name === 'disk' ? server.environment.disk(workspace, 1, input.refresh) : execute(name, input, signal, directory, server.shell),
+      execute: async signal => {
+        authorizeDirectory(); checkSignal(signal);
+        const data = name === 'environment' ? await server.environment.server(input.refresh)
+          : name === 'disk' ? await server.environment.disk(workspace, directoryRevision, input.refresh) : await execute(name, input, signal, directory, server.shell);
+        authorizeDirectory(); return data;
+      },
     });
     const abort = () => server.execution.cancel(identity, requestId, 'http_cancelled');
     if (context.abortSignal) {
@@ -93,37 +111,55 @@ function createServerArp(server) {
     if (!value.ok) throw arp.arpError(value.error.code, value.error.message, { performed: value.receipt.performed,
       details: { reason: value.error.reason, result: value.result, execution: value.execution, audit: value.audit } });
     return { ...value.result, execution: value.execution, receipt: value.receipt, audit: value.audit,
-      target: { serverId: server.serverId, workspaceId: directoryScoped ? 'startup' : null, resolvedPath: directoryScoped ? directory : null } };
+      target: { serverId: server.serverId, workspaceId: workspace?.id || null, resolvedPath: workspace ? directory : null } };
+  }
+  function withWorkspace(schema) {
+    return { ...schema, properties: { ...schema.properties,
+      workspaceId: { type: 'string', minLength: 1, maxLength: 200, description: 'GET /local 返回的已授权目录 ID；权限由服务端 /config 管理' } },
+      required: [...(schema.required || []), 'workspaceId'] };
   }
   const local = { routeContracts: [], handlers: { GET: {}, POST: {} } };
   function localGet(uri, schema, summary, handler) {
     local.routeContracts.push(route(uri, 'GET', schema, 'local.execute', summary));
     local.handlers.GET[uri] = handler;
   }
-  localGet('/local', EMPTY, '服务端本地能力；独立于浏览器扩展，文件路径基于服务端启动目录', request => result(request.uri, 'ServerLocal', describeLocal()));
+  localGet('/local', EMPTY, '服务端本地能力与当前 HTTP 操作者的目录授权；内置目录按清单授权，界面新增目录由 /config 管理', request => result(request.uri, 'ServerLocal', describeLocal()));
   localGet('/local/desktop', EMPTY, '服务端桌面能力', request => result(request.uri, 'ServerDesktop', server.capabilities.desktop));
-  for (const name of ['environment', 'disk']) localGet('/local/' + name, ENVIRONMENT_INPUT_SCHEMA, '服务端' + name,
+  for (const name of ['environment', 'disk']) localGet('/local/' + name, name === 'disk' ? withWorkspace(ENVIRONMENT_INPUT_SCHEMA) : ENVIRONMENT_INPUT_SCHEMA, '服务端' + name,
     async (request, context) => result(request.uri, 'LocalEnvironment', await runLocal(name, request.query, context)));
   for (const [name, definition] of Object.entries(OPERATIONS)) {
     if (name === 'desktop') continue;
     const uri = '/local/' + name;
-    local.routeContracts.push(route(uri, 'POST', definition.inputSchema, 'local.execute', definition.summary, isRead(name, {}) ? 'read' : 'execute'));
+    const inputSchema = contract.own(contract.DIRECTORY_OPERATIONS, name) ? withWorkspace(definition.inputSchema) : definition.inputSchema;
+    local.routeContracts.push(route(uri, 'POST', inputSchema, 'local.execute', definition.summary, isRead(name, {}) ? 'read' : 'execute'));
     local.handlers.POST[uri] = async (request, context) => {
-      const data = await runLocal(name, request.body, context);
+      const data = await runLocal(name, request.body, context, request.targetBinding);
       return result(request.uri, 'LocalOperationResult', data, data.receipt);
     };
   }
-  registry.register(adapters.create({ root: 'local', resource: local }));
+  const localAdapter = adapters.create({ root: 'local', resource: local });
+  localAdapter.prepareRequest = (_context, request) => {
+    const name = request.uri.split('/').pop();
+    if (request.method !== 'POST' || !contract.own(contract.DIRECTORY_OPERATIONS, name)) return;
+    const workspace = server.directoryGrants.authorize('http:operator', request.body.workspaceId, name);
+    request.targetBinding = { workspaceId: workspace.id, resolvedPath: workspace.resolvedPath, directoryRevision: server.directoryGrants.revision };
+  };
+  registry.register(localAdapter);
   const clients = { routeContracts: [
-    route('/clients', 'GET', EMPTY, 'clients.read', '此服务端全部已连接客户端及总数 total；isSelf 标识来源客户端'),
+    route('/clients', 'GET', EMPTY, 'clients.read', 'WebSocket 扩展与有权访问的 HTTP MCP 客户端；type 区分接入类型，isSelf 标识来源客户端'),
     route('/clients/{clientId}/arp', 'POST', { type: 'object', properties: {
       method: { enum: arp.METHODS }, request: { type: 'object', description: '目标客户端的 ARP 工具参数，包含 uri 以及该方法需要的 body、patch 等字段' },
-    }, required: ['method', 'request'], additionalProperties: false }, 'clients.call', '通过服务端调用指定客户端的 ARP 能力；拒绝调用自己', 'execute'),
+    }, required: ['method', 'request'], additionalProperties: false }, 'clients.call', '通过服务端调用 WebSocket 扩展客户端的 ARP 能力；拒绝调用自己，HTTP MCP 客户端请使用 /tools 路径', 'execute'),
+    route('/clients/{clientId}/tools', 'GET', contract.HTTP_MCP_TOOL_LIST_QUERY, 'clients.read', '查询 HTTP MCP 客户端的工具目录，支持 q 关键词过滤；name 和 inputSchema 用于同一客户端的 /tools/{toolName}/calls'),
+    route('/clients/{clientId}/tools/{toolName}/calls', 'POST', { type: 'object', properties: { arguments: { type: 'object' } },
+      required: ['arguments'], additionalProperties: false }, 'clients.call', '调用指定 HTTP MCP 客户端的工具；工具名称取自目录，参数由远端验证，结果未知时不自动重试', 'execute'),
   ], handlers: { GET: {}, POST: {} } };
   clients.handlers.GET['/clients'] = (request, context) => {
-    const items = server.listExtensionClients().map(item => {
+    const items = server.listClients(context).map(item => {
       const isSelf = !!context.sourceIdentity && item.clientId === context.sourceIdentity.clientId;
-      return { ...item, isSelf, links: isSelf ? [] : [{ rel: 'arp', href: '/clients/' + encodeURIComponent(item.clientId) + '/arp', method: 'POST' }] };
+      return { ...item, isSelf, links: isSelf ? [] : item.type === 'mcp'
+        ? [{ rel: 'tools', href: '/clients/' + encodeURIComponent(item.clientId) + '/tools', method: 'GET' }]
+        : [{ rel: 'arp', href: '/clients/' + encodeURIComponent(item.clientId) + '/arp', method: 'POST' }] };
     });
     return result(request.uri, 'ClientCollection', { serverId: server.serverId, serverName: server.serverName, items, total: items.length });
   };
@@ -133,6 +169,14 @@ function createServerArp(server) {
     catch (error) { throw arp.arpError(error.code || 'UPSTREAM_FAILED', error.message,
       { performed: error.performed || 'no', details: { ...(error.details || {}), reason: error.reason } }); }
     return clientResult(request.uri, envelope);
+  };
+  clients.handlers.GET['/clients/{clientId}/tools'] = (request, context) => result(request.uri, 'McpClientTools', server.httpMcpClients.tools(request.params.clientId, context, request.query));
+  clients.handlers.POST['/clients/{clientId}/tools/{toolName}/calls'] = async (request, context) => {
+    const value = await server.httpMcpClients.call(request.params.toolName, request.body.arguments, { ...context, target: request.params.clientId });
+    if (value.isError) throw arp.arpError('UPSTREAM_FAILED', '远端 MCP 工具返回执行错误', {
+      performed: 'yes', retryable: false, details: { result: value },
+    });
+    return result(request.uri, 'McpToolResult', value, { performed: 'yes' });
   };
   registry.register(adapters.create({ root: 'clients', resource: clients }));
   const archive = server.archive;
@@ -181,8 +225,20 @@ function createServerArp(server) {
   registry.register(createDevToolsResource(server.devtools));
   const router = arp.createRouter({ registry, requestId: randomUUID, idempotency: { retentionMs: LIMITS.settledTtlMs },
     authorize: ({ descriptor, request, context, route }) => {
+      if (route.template.startsWith('/local/') && request.method !== 'OPTIONS') {
+        const name = route.template.split('/').pop();
+        if (name === 'disk' || contract.own(contract.DIRECTORY_OPERATIONS, name)) {
+          if (context.sourceIdentity) throw arp.arpError('FORBIDDEN', 'WebSocket 本地操作请使用已授权的 local.call');
+          server.directoryGrants.authorize('http:operator', (request.body || request.query).workspaceId, name);
+        }
+      }
       if (route.template === '/clients/{clientId}/arp' && context.target && context.target !== route.match(request.uri).clientId) {
         throw arp.arpError('INVALID_REQUEST', '目标客户端与 HTTP 会话绑定不一致');
+      }
+      if (route.template.startsWith('/clients/{clientId}/tools')) {
+        const params = route.match(request.uri);
+        if (context.target && context.target !== params.clientId) throw arp.arpError('INVALID_REQUEST', '目标客户端与 HTTP 会话绑定不一致');
+        server.httpMcpClients.authorize(params.clientId, context);
       }
       // Check current database grants before the router can replay a cached result.
       if (route.template.startsWith('/postgres/')) server.postgres.authorize(context, route.template === '/postgres/execute', request.body);

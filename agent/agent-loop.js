@@ -707,7 +707,7 @@
         }
 
         await incrementCounter(lease, 'loopIterationCount');
-        var measuredInputTokens = response.usage
+        var measuredInputTokens = response.usage && !response.usage.estimated
           ? Number(response.usage.inputTokens || 0)
             + Number(response.usage.cacheReadTokens || 0)
             + Number(response.usage.cacheWriteTokens || 0)
@@ -715,7 +715,7 @@
         if (typeof contextBuilder.recordUsageCalibration === 'function' && measuredInputTokens > 0) {
           contextBuilder.recordUsageCalibration({
             serviceId: built.request.serviceId, model: built.request.model,
-            estimatedInputTokens: built.trace.inputTokens,
+            estimatedInputTokens: built.trace.rawEstimatedInputTokens || built.trace.inputTokens,
             actualInputTokens: measuredInputTokens,
           });
         }

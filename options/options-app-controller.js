@@ -31,7 +31,7 @@
       if (minutes < 43200) return Math.floor(minutes / 1440) + ' 天前';
       return new Date(timestamp).toLocaleDateString();
     }
-    function fail(error) { options.toast(error.message || String(error), true); }
+    function fail(error) { options.toast(root.ConversationProfileSchema.resourceErrorText(error), true); }
     function unwrap(response) { if (response.error) throw Object.assign(new Error(response.error.message), { code: response.error.code }); return response.primary.data; }
     function get(uri) { return client.get(uri).then(unwrap); }
     function manage(operation, input) {
@@ -553,6 +553,8 @@
     }
     async function permissions(appId) {
       if (!await confirmDrawerClose()) return;
+      var target = new URLSearchParams(location.search);
+      var requested = target.get('appId') === appId && target.get('action') === 'permissions' ? (target.get('focusPermission') || '').split(',').filter(Boolean) : [];
       var app = null, draft = null, readSequence = 0, pendingRefresh = false, ready = false;
       var container = el('div', undefined, 'app-permissions'), form = el('fieldset'), content = el('div', undefined, 'app-permission-content');
       var notice = el('p', '正在读取权限…', 'app-permission-notice'); notice.setAttribute('role', 'status');
@@ -634,7 +636,10 @@
         document.getElementById('drawer-title').textContent = app.name + ' · 权限';
         content.replaceChildren();
         var master = el('section', undefined, 'app-permission-card');
-        master.append(el('h4', 'SDK 开关'), checkbox('允许此应用通过 SDK 调用能力', draft.enabled, function (enabled) { change({ enabled: enabled }); }));
+        var defaults = app.__builtin && app.__builtinDefaultPermissions;
+        var sdk = checkbox('允许此应用通过 SDK 调用能力', draft.enabled, function (enabled) { change({ enabled: enabled }); });
+        sdk.querySelector('input').disabled = !!defaults && !defaults.enabled;
+        master.append(el('h4', 'SDK 开关'), sdk);
         var permissionActions = el('div', undefined, 'app-actions');
         permissionActions.append(button('重置为默认权限', function () {
           change({ enabled: app.permissions.defaultEnabled, generationScope: app.permissions.defaultGenerationScope.slice(), resources: app.permissions.defaultResources.slice() });
@@ -642,37 +647,41 @@
         master.append(permissionActions);
         var scope = el('section', undefined, 'app-permission-card');
         scope.append(el('h4', '应用数据与绑定动作范围'));
-        var capabilityLabels = { 'data.read': '读取本应用数据', 'data.write': '保存本应用数据', 'data.delete': '删除本应用数据', 'actions.run': '运行绑定的流程或脚本' };
-        C.CAPABILITIES.forEach(function (capability) {
-          scope.append(checkbox(capabilityLabels[capability] || capability, draft.generationScope.includes(capability), function (enabled) {
+        var permissionLabel = root.ConversationProfileSchema.permissionLabel;
+        (defaults ? app.permissions.defaultGenerationScope : C.CAPABILITIES).forEach(function (capability) {
+          scope.append(checkbox(permissionLabel(capability), draft.generationScope.includes(capability), function (enabled) {
             var selected = draft.generationScope.filter(function (key) { return key !== capability; });
             if (enabled) selected.push(capability); change({ generationScope: selected });
           }));
         });
         permissionDefaults.replaceChildren(el('b', '默认权限：'),
-          app.__builtin && app.__builtinDefaultPermissions && app.__builtinDefaultPermissions.resources !== 'system'
+          defaults
             ? '使用应用随包声明，可按需调整。' : '使用系统默认值，可按需调整。');
-        content.append(master, scope, el('h4', '扩展模块权限'));
-        var groups = new Map(), operationLabels = { read: '读取', write: '创建和修改', delete: '删除', execute: '执行', cancel: '取消运行', call: '调用工具', interact: '页面交互', javascript: '执行页面脚本', navigate: '导航', debugger: '调试器', 'tabs.write': '管理标签页', 'windows.write': '管理窗口', 'downloads.read': '读取下载', 'downloads.write': '管理下载', 'nodes.read': '读取节点', 'nodes.write': '修改节点', 'nodes.delete': '删除节点', 'report.read': '读取报告', 'debug.read': '读取调试数据', 'trace.read': '读取追踪记录', 'export.read': '导出' };
+        content.append(master);
+        if (!defaults || app.permissions.defaultGenerationScope.length) content.append(scope);
+        if (app.permissions.resourceCatalog.length) content.append(el('h4', '扩展模块权限'));
+        var groups = new Map();
         app.permissions.resourceCatalog.forEach(function (item) {
-          if (!groups.has(item.group)) groups.set(item.group, []);
-          groups.get(item.group).push(item);
+          var module = item.name.split('.')[0];
+          if (!groups.has(module)) groups.set(module, []);
+          groups.get(module).push(item);
         });
-        groups.forEach(function (items, group) {
-          var panel = el('details', undefined, 'app-permission-scope'); panel.dataset.group = group; panel.open = opened.has(group);
-          panel.append(el('summary', group + ' · ' + items.filter(function (item) { return draft.resources.includes(item.name); }).length + '/' + items.length));
+        var ordered = Array.from(groups);
+        if (requested.length) ordered.sort(function (left, right) {
+          return Number(right[1].some(item => requested.includes(item.name))) - Number(left[1].some(item => requested.includes(item.name)));
+        });
+        ordered.forEach(function ([group, items]) {
+          var panel = el('details', undefined, 'app-permission-scope'); panel.dataset.group = group; panel.open = opened.has(group) || items.some(item => requested.includes(item.name));
+          panel.append(el('summary', items[0].group + ' · ' + items.filter(function (item) { return draft.resources.includes(item.name); }).length + '/' + items.length));
           if (items.length > 1) panel.append(checkbox('允许此模块全部权限', items.every(function (item) { return draft.resources.includes(item.name); }), function (enabled) {
             var names = items.map(function (item) { return item.name; });
             change({ resources: draft.resources.filter(function (name) { return !names.includes(name); }).concat(enabled ? names : []) });
           }));
           items.forEach(function (item) {
-            var operation = item.name.slice(item.name.indexOf('.') + 1);
-            var label = item.name === 'local.execute' ? '操作本地文件、执行命令和控制桌面' : operationLabels[operation] || operation;
-            var control = checkbox(label, draft.resources.includes(item.name), function (enabled) {
+            var control = checkbox(permissionLabel(item.name), draft.resources.includes(item.name), function (enabled) {
               var selected = draft.resources.filter(function (name) { return name !== item.name; });
               if (enabled) selected.push(item.name); change({ resources: selected });
             });
-            control.title = item.name + '：' + (item.name === 'local.execute' ? label : item.description);
             panel.append(control);
           });
           content.append(panel);
@@ -881,7 +890,7 @@
         try { await action(); }
         catch (error) {
           if (error.code === 'REVISION_CONFLICT') refresh.hidden = false;
-          report(error.message || String(error), true); throw error;
+          report(root.ConversationProfileSchema.resourceErrorText(error), true); throw error;
         }
         finally {
           activeEditor.busy = false; controls.forEach(function (control) { control.disabled = false; }); asset.disabled = false;

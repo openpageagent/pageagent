@@ -87,7 +87,19 @@ pre { white-space: pre-wrap; font-size: 12px; line-height: 1.65; background: var
 .account-setting > button { flex-shrink: 0; }
 #platform-fields .form-row { min-width: 0; }
 .form-row-wide { grid-column: 1 / -1; }
+#http-client-form .form-row { min-width: 0; }
+#http-client-headers { width: 100%; box-sizing: border-box; resize: vertical; }
+#http-client-form .switch-label { margin: 8px 0; font-family: inherit; font-size: 13px; letter-spacing: normal; }
+#http-client-form .switch-text { overflow-wrap: anywhere; }
 .form-row label.check-label { display: flex; letter-spacing: normal; font-family: inherit; }
+#directory-form .form-row { min-width: 0; }
+.directory-grants-scroll { overflow-x: auto; margin: 12px 0; }
+.directory-grants-table { width: 100%; min-width: 440px; border-collapse: collapse; font-size: 13px; }
+.directory-grants-table th, .directory-grants-table td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: center; }
+.directory-grants-table th { color: var(--text-secondary); font-weight: 500; white-space: nowrap; }
+.directory-grants-table th:first-child, .directory-grants-table td:first-child { text-align: left; width: 100%; min-width: 160px; overflow-wrap: anywhere; }
+.directory-grants-table small { display: block; margin-top: 4px; color: var(--text-secondary); }
+.directory-grants-table input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 div.item-card:not([role="button"]) { cursor: default; }
 #devtools-panel .switch-label { margin: 8px 0; font-family: inherit; font-size: 13px; letter-spacing: normal; }
 #devtools-panel .switch-text { overflow-wrap: anywhere; }

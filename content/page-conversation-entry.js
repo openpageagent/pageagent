@@ -33,6 +33,7 @@
   var disposed = false;
   var initialized = false;
   var openRequested = false;
+  var focusRequested = false;
   var initRetryTimer = 0;
   var panel = null;
   var listeners = [];
@@ -40,6 +41,19 @@
   var visibilityRevision = 0;
   var screenshotVisibilitySequence = 0;
   var screenshotVisibilityStates = Object.create(null);
+
+  function handleOpenConversation(message, sender, sendResponse) {
+    if (disposed || !message || message.type !== 'OPEN_PAGE_CONVERSATION') return undefined;
+    if (sender && sender.id && chrome.runtime.id && sender.id !== chrome.runtime.id) return undefined;
+    try {
+      focusRequested = true;
+      open();
+      sendResponse({ ok: true });
+    } catch (error) {
+      sendResponse({ ok: false, error: error && error.message || '打开页面对话失败' });
+    }
+    return undefined;
+  }
 
   function handleScreenshotVisibility(message, sender, sendResponse) {
     if (!message || message.type !== 'PAGE_CONVERSATION_SCREENSHOT_VISIBILITY') return undefined;
@@ -126,6 +140,7 @@
   }
 
   function removePanel() {
+    focusRequested = false;
     if (!panel) return;
     try { panel.destroy(); } catch (_) {}
     panel = null;
@@ -133,6 +148,12 @@
 
   function isOpen() {
     return !disposed && !!panel;
+  }
+
+  function focusPanel() {
+    if (!focusRequested || !panel) return;
+    focusRequested = false;
+    panel.focusInput();
   }
 
   function publishState() {
@@ -157,6 +178,7 @@
         throw error;
       }
     }
+    focusPanel();
     publishState();
     persistVisibility(true).catch(function () {});
     return isOpen();
@@ -231,6 +253,7 @@
     window.__pageAgentPageConversationInstalled = true;
     window.__pageAgentPageConversationInitializing = false;
     if (openRequested) createPanel();
+    focusPanel();
     publishState();
   }
 
@@ -248,6 +271,7 @@
     document.removeEventListener('visibilitychange', handleVisibilityRestore);
     window.removeEventListener('pagehide', handlePageHide);
     window.removeEventListener('pageshow', handleVisibilityRestore);
+    chrome.runtime.onMessage.removeListener(handleOpenConversation);
     chrome.runtime.onMessage.removeListener(handleScreenshotVisibility);
     initialized = false;
     visibilityClient = null;
@@ -270,6 +294,7 @@
   });
   window.PageAgentPageConversationEntry = api;
   window.__pageAgentPageConversationDestroy = destroy;
+  chrome.runtime.onMessage.addListener(handleOpenConversation);
   chrome.runtime.onMessage.addListener(handleScreenshotVisibility);
   document.addEventListener('visibilitychange', handleVisibilityRestore);
   window.addEventListener('pagehide', handlePageHide);

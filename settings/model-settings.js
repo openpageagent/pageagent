@@ -121,6 +121,7 @@
       || (service.protocol && service.protocol !== 'chat_completions')
       || (service.apiStyle && service.apiStyle !== 'chat_completions')
       || (service.maxContextTokens && service.maxContextTokens !== DEFAULT_MAX_CONTEXT_TOKENS)
+      || service.summaryMaxContextTokens || service.summaryMaxOutputTokens
       || service.autoCompactTokenLimit
       || (service.reasoningEffort && service.reasoningEffort !== 'auto')
       || service.serviceTier === 'priority'
@@ -142,6 +143,7 @@
       && !String(service.userAgent || '').trim()
       && normalizeModelProtocol(service.protocol || service.apiStyle || service.api_style) === 'chat_completions'
       && normalizeMaxContextTokens(service.maxContextTokens) === DEFAULT_MAX_CONTEXT_TOKENS
+      && !service.summaryMaxContextTokens && !service.summaryMaxOutputTokens
       && !normalizePositiveInt(service.autoCompactTokenLimit || service.auto_compact_token_limit, 0, 2000000)
       && normalizeReasoningEffort(service.reasoningEffort || service.reasoning_effort) === 'auto'
       && service.serviceTier !== 'priority'
@@ -177,6 +179,8 @@
       protocol: normalizeModelProtocol(service.protocol || service.apiStyle || service.api_style || service.callStyle || service.call_style),
       userAgent: normalizeUserAgent(service.userAgent || service.user_agent),
       maxContextTokens: normalizeMaxContextTokens(service.maxContextTokens),
+      summaryMaxContextTokens: normalizePositiveInt(service.summaryMaxContextTokens, 0, MAX_CONTEXT_TOKENS_LIMIT),
+      summaryMaxOutputTokens: normalizePositiveInt(service.summaryMaxOutputTokens, 0, MAX_CONTEXT_TOKENS_LIMIT),
       autoCompactTokenLimit: normalizePositiveInt(service.autoCompactTokenLimit || service.auto_compact_token_limit, 0, 2000000),
       reasoningEffort: normalizeReasoningEffort(service.reasoningEffort || service.reasoning_effort),
       serviceTier: service.serviceTier === 'priority' ? 'priority' : 'auto',
@@ -198,6 +202,10 @@
       model: raw.model,
       visionModel: raw.visionModel,
       summaryModel: raw.summaryModel,
+      maxContextTokens: raw.maxContextTokens,
+      summaryMaxContextTokens: raw.summaryMaxContextTokens,
+      summaryMaxOutputTokens: raw.summaryMaxOutputTokens,
+      autoCompactTokenLimit: raw.autoCompactTokenLimit || raw.auto_compact_token_limit,
       protocol: raw.protocol || raw.apiStyle || raw.api_style,
       userAgent: raw.userAgent || raw.user_agent,
       headers: raw.headers,
@@ -278,6 +286,8 @@
       protocol: defaultService.protocol || 'chat_completions',
       userAgent: defaultService.userAgent || '',
       maxContextTokens: defaultService.maxContextTokens || DEFAULT_MAX_CONTEXT_TOKENS,
+      summaryMaxContextTokens: defaultService.summaryMaxContextTokens || 0,
+      summaryMaxOutputTokens: defaultService.summaryMaxOutputTokens || 0,
       autoCompactTokenLimit: defaultService.autoCompactTokenLimit || 0,
       reasoningEffort: defaultService.reasoningEffort || 'auto',
       serviceTier: defaultService.serviceTier || 'auto',
@@ -386,13 +396,13 @@
 
   function anthropicSupportsEffort(model) {
     model = String(model || '').toLowerCase();
-    if (model.indexOf('opus-4-6') >= 0 || model.indexOf('sonnet-4-6') >= 0) return true;
+    if (anthropicSupportsMaxEffort(model) || model.indexOf('sonnet-4-6') >= 0) return true;
     if (model.indexOf('haiku') >= 0 || model.indexOf('sonnet') >= 0 || model.indexOf('opus') >= 0) return false;
     return true;
   }
 
   function anthropicSupportsMaxEffort(model) {
-    return String(model || '').toLowerCase().indexOf('opus-4-6') >= 0;
+    return /opus-(?:4-[678]|5)(?:\D|$)/i.test(String(model || ''));
   }
 
   function mapAnthropicReasoningEffort(effort, model) {
@@ -402,14 +412,14 @@
     return '';
   }
 
+  function fixedAnthropicThinkingTokens(model, effort) {
+    return anthropicSupportsEffort(model) ? 0 : anthropicThinkingBudget(normalizeReasoningEffort(effort));
+  }
+
   function resolveAnthropicMaxTokens(model, effort, requestedMaxTokens) {
     var maxTokens = Math.max(1, Math.floor(Number(requestedMaxTokens) || 4096));
-    effort = normalizeReasoningEffort(effort);
-    if (effort !== 'none' && effort !== 'auto' && !anthropicSupportsEffort(model)) {
-      var thinkingBudget = anthropicThinkingBudget(effort);
-      if (thinkingBudget > 0) maxTokens = Math.max(maxTokens, thinkingBudget + 1024);
-    }
-    return maxTokens;
+    var thinkingBudget = fixedAnthropicThinkingTokens(model, effort);
+    return thinkingBudget ? Math.max(maxTokens, thinkingBudget + 1024) : maxTokens;
   }
 
   function setIfMissing(body, key, value) {
@@ -939,6 +949,7 @@
     normalizeContextCompression: normalizeContextCompression,
     autoCompactTokenLimit: autoCompactTokenLimit,
     applyReasoningEffortToBody: applyReasoningEffortToBody,
+    fixedAnthropicThinkingTokens: fixedAnthropicThinkingTokens,
     resolveAnthropicMaxTokens: resolveAnthropicMaxTokens,
     estimateTextTokens: estimateTextTokens,
     estimateMessageTokens: estimateMessageTokens,

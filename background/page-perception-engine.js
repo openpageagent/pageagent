@@ -1555,28 +1555,47 @@
         'return found.filter(function(el){return !excluded(el)});' +
       '})(' + JSON.stringify(locator || {}) + ')';
     }
-    async function queryBackendNodes(send, locator, signal) {
+    async function queryBackendNodes(send, locator, signal, candidateLimit) {
       ensureNotAborted(signal);
-      var contexts = await isolatedContexts(send, signal);
+      var frames = await frameRecords(send);
+      var contexts = [];
+      var routesReady = false;
+      candidateLimit = Math.max(0, Math.floor(Number(candidateLimit) || 0));
       var candidates = [];
       var queryErrors = [];
       var remoteNodeCount = 0;
       try {
-        for (var contextIndex = 0; contextIndex < contexts.length; contextIndex += 1) {
+        for (var frameIndex = 0; frameIndex < frames.length; frameIndex += 1) {
           ensureNotAborted(signal);
-          var context = contexts[contextIndex];
-          if (locator.frameId && String(locator.frameId) !== String(context.frameId)) continue;
-          var contextSend = context.send || senderForFrame(send, context.frameId);
+          var frame = frames[frameIndex];
+          if (locator.frameId && String(locator.frameId) !== frame.id) continue;
+          if (frame.parentId && !routesReady && typeof send.waitForFrameRoutes === 'function') {
+            await send.waitForFrameRoutes();
+            routesReady = true;
+            ensureNotAborted(signal);
+          }
+          var contextSend = senderForFrame(send, frame.id);
           var evaluateParams = {
             expression: remoteQueryExpression(locator),
             returnByValue: false, objectGroup: 'page-agent-query', silent: true,
           };
-          if (Number(context.executionContextId) > 0) evaluateParams.contextId = context.executionContextId;
+          // Node lookup needs no frame geometry. Create a child context only
+          // when querying that frame, and use it immediately.
+          if (frame.parentId) {
+            var created = await contextSend('Page.createIsolatedWorld', {
+              frameId: frame.id, worldName: 'page-agent-perception', grantUniveralAccess: false,
+            }, 5000);
+            if (!(Number(created && created.executionContextId) > 0)) {
+              fail('PAGE_STATE_UNAVAILABLE', '无法建立页面元素查询上下文', { frameId: frame.id });
+            }
+            evaluateParams.contextId = created.executionContextId;
+          }
+          contexts.push({ frameId: frame.id, send: contextSend });
           var evaluated = await contextSend('Runtime.evaluate', evaluateParams, 10000);
           if (evaluated.exceptionDetails) throw evaluated.exceptionDetails;
           var arrayObjectId = evaluated.result && evaluated.result.objectId;
           if (!arrayObjectId) {
-            queryErrors.push({ frameId: context.frameId, message: '页面查询没有返回节点数组' });
+            queryErrors.push({ frameId: frame.id, message: '页面查询没有返回节点数组' });
             continue;
           }
           var properties = await contextSend('Runtime.getProperties', { objectId: arrayObjectId, ownProperties: true }, 10000);
@@ -1588,8 +1607,10 @@
               objectId: numeric[propertyIndex].value.objectId, depth: 0, pierce: true,
             }, 5000);
             var backend = Number(described.node && described.node.backendNodeId) || 0;
-            if (backend) candidates.push({ backendNodeId: backend, frameId: context.frameId });
+            if (backend) candidates.push({ backendNodeId: backend, frameId: frame.id });
+            if (candidateLimit && candidates.length >= candidateLimit) break;
           }
+          if (candidateLimit && candidates.length >= candidateLimit) break;
         }
         var unique = [];
         var seen = Object.create(null);
@@ -1597,7 +1618,7 @@
           var key = candidate.frameId + ':' + candidate.backendNodeId;
           if (!seen[key]) { seen[key] = true; unique.push(candidate); }
         });
-        if (!unique.length && (remoteNodeCount > 0 || queryErrors.length >= contexts.length)) {
+        if (!unique.length && (remoteNodeCount > 0 || queryErrors.length > 0 && queryErrors.length >= contexts.length)) {
           fail('PAGE_STATE_UNAVAILABLE', '页面元素查询失败', {
             locator: locator,
             remoteNodeCount: remoteNodeCount,
@@ -1744,7 +1765,7 @@
           text: locator.textSelector || locator.text || '', exact: locator.exact === true, caseSensitive: locator.caseSensitive === true,
           rankTextMatches: !locator.selector && !locator.label && !!(locator.textSelector || locator.text),
           ref: locator.ref || '', label: locator.label || '', scopeSelector: locator.scopeSelector || '', scopeRef: locator.scopeRef || '', frameId: locator.frameId || '',
-        }, resolveOptions.signal);
+        }, resolveOptions.signal, resolveOptions.candidateLimit);
         candidateCount = candidates.length;
         if (Number(locator.minCount) > 0 && candidates.length < Number(locator.minCount)) return { count: candidates.length, missing: true };
         var chosen = chooseCandidate(candidates, locator.elementIndex !== undefined ? locator.elementIndex : locator.index);
@@ -1808,6 +1829,7 @@
         return resolveTargetWithSend(send, tabId, locator, {
           targetRef: waitOptions.targetRef || locator.targetRef || null,
           requireGeometry: waitOptions.requireGeometry !== false,
+          candidateLimit: waitOptions.candidateLimit,
           signal: waitOptions.signal,
         }).then(function (resolved) {
           var waitingForVisible = waitOptions.visible === true && resolved && resolved.target && resolved.target.visible !== true;
@@ -1985,11 +2007,101 @@
         await rawSender(targetSend)('Runtime.releaseObjectGroup', { objectGroup: 'page-perception-options' }, 5000).catch(function () {});
       }
     }
+    // Runs entirely in the target document. Every sample reads live DOM values;
+    // only this observation's stability comparison survives between samples.
+    async function scrollInfoRuntime(input, query) {
+      var threshold = Math.max(1, Number(input.thresholdPx) || 2);
+      var stableMs = Math.max(0, Number(input.stableMs) || 0);
+      var deadline = performance.now() + Math.max(1, Number(input.timeoutMs) || 5000);
+      var previousSource = null;
+      var previousScroller = null;
+      var signature = '';
+      var stableSince = 0;
+      for (;;) {
+        var source = this;
+        if (query) {
+          var list = query();
+          var index = Number(input.containerIndex);
+          if (!Number.isInteger(index) || index === 0) index = 0;
+          else if (index < 0) index = list.length + index;
+          else index -= 1;
+          source = list[index];
+        }
+        if (!source || source.isConnected === false) return null;
+        var root = document.scrollingElement || document.documentElement;
+        var isDocument = source === document.documentElement || source === root;
+        var el = isDocument ? root : source;
+        if (!el) return null;
+        var rect = isDocument
+          ? { left: 0, top: 0, right: innerWidth, bottom: innerHeight }
+          : source.getBoundingClientRect();
+        var left = rect.left, top = rect.top, right = rect.right, bottom = rect.bottom;
+        if (!isDocument) {
+          for (var parent = source.parentElement; parent; parent = parent.parentElement) {
+            var style = getComputedStyle(parent);
+            var parentRect = parent.getBoundingClientRect();
+            if (/^(?:hidden|clip|auto|scroll)$/.test(style.overflowX)) {
+              left = Math.max(left, parentRect.left);
+              right = Math.min(right, parentRect.right);
+            }
+            if (/^(?:hidden|clip|auto|scroll)$/.test(style.overflowY)) {
+              top = Math.max(top, parentRect.top);
+              bottom = Math.min(bottom, parentRect.bottom);
+            }
+          }
+          left = Math.max(0, left);
+          top = Math.max(0, top);
+          right = Math.min(innerWidth, right);
+          bottom = Math.min(innerHeight, bottom);
+        }
+        var width = Math.max(0, right - left), height = Math.max(0, bottom - top);
+        var scrollTop = el.scrollTop, scrollLeft = el.scrollLeft;
+        var scrollHeight = el.scrollHeight, scrollWidth = el.scrollWidth;
+        var clientHeight = el.clientHeight, clientWidth = el.clientWidth;
+        var maxTop = Math.max(0, scrollHeight - clientHeight);
+        var maxLeft = Math.max(0, scrollWidth - clientWidth);
+        var remainingTop = Math.max(0, maxTop - scrollTop);
+        var remainingLeft = Math.max(0, maxLeft - scrollLeft);
+        var value = {
+          scrollTop: scrollTop, scrollLeft: scrollLeft, scrollHeight: scrollHeight, scrollWidth: scrollWidth,
+          clientHeight: clientHeight, viewportHeight: clientHeight, clientWidth: clientWidth, viewportWidth: clientWidth,
+          maxTop: maxTop, maxLeft: maxLeft, remainingPx: remainingTop,
+          atTop: scrollTop <= threshold, atBottom: remainingTop <= threshold,
+          atLeft: scrollLeft <= threshold, atRight: remainingLeft <= threshold,
+          scrollableY: scrollHeight > clientHeight, scrollableX: scrollWidth > clientWidth,
+          documentScroller: isDocument, x: left + width / 2, y: top + height / 2,
+          bounds: { x: left, y: top, width: width, height: height },
+        };
+        if (!value.atBottom || !stableMs) return value;
+        var now = performance.now();
+        var nextSignature = [scrollTop, scrollHeight, clientHeight].join(':');
+        if (source !== previousSource || el !== previousScroller || nextSignature !== signature) {
+          previousSource = source;
+          previousScroller = el;
+          signature = nextSignature;
+          stableSince = now;
+        }
+        if (now - stableSince >= stableMs) return value;
+        if (now >= deadline) {
+          value.atBottom = false;
+          return value;
+        }
+        await new Promise(function (resolve) {
+          setTimeout(resolve, Math.max(1, Math.min(50, stableMs - (now - stableSince), deadline - now)));
+        });
+      }
+    }
     async function readScrollInfoWithSend(send, tabId, input) {
       input = input || {};
       send = signalSender(send, input.signal);
       ensureNotAborted(input.signal);
-      var thresholdPx = Math.max(1, Number(input.thresholdPx) || 2);
+      var timeoutMs = Math.max(1, Math.min(Number(input.timeoutMs) || 5000, 60000));
+      var runtimeInput = {
+        thresholdPx: input.thresholdPx,
+        containerIndex: input.containerIndex,
+        stableMs: Math.max(0, Math.min(Number(input.stableMs) || 0, 5000)),
+        timeoutMs: timeoutMs,
+      };
       var targetRef = input.containerTargetRef || null;
       var containerSelector = String(input.containerSelector || '').trim();
       if (!targetRef && !containerSelector) {
@@ -1997,45 +2109,57 @@
       }
       var objectId = '';
       var resolvedTarget = null;
+      var mainFrame = null;
       if (targetRef) {
-        resolvedTarget = await resolveTargetWithSend(send, tabId, {}, { targetRef: targetRef, signal: input.signal });
+        mainFrame = mainFrameFromTree(await send('Page.getFrameTree', {}, timeoutMs));
+        var currentDocumentId = 'document_' + factContract.hash([tabId, mainFrame.id, mainFrame.loaderId].join(':'));
+        if (String(targetRef.documentId || '') !== currentDocumentId) {
+          fail('TARGET_STALE', '滚动容器所属页面已经变化', { targetRef: targetRef, currentDocumentId: currentDocumentId });
+        }
+        var identity = targetIdentity(tabId, currentDocumentId, targetRef);
+        if (!identity) fail('TARGET_STALE', '滚动容器引用缺少 CDP 节点身份', { targetRef: targetRef });
+        resolvedTarget = { target: identity, targetRef: targetRef };
         var node = await senderForFrame(send, resolvedTarget.target.frameId)('DOM.resolveNode', { backendNodeId: resolvedTarget.target.backendNodeId, objectGroup: 'page-perception-scroll' }, 5000);
         ensureNotAborted(input.signal);
         objectId = node && node.object && node.object.objectId || '';
         if (!objectId) fail('TARGET_STALE', '滚动容器目标已经失效', { targetRef: targetRef });
       }
-      var scrollInfoFunction = 'function(threshold){var source=this,root=document.scrollingElement||document.documentElement,isDocument=source===document.documentElement||source===root,el=isDocument?root:source,r=isDocument?{left:0,top:0,right:innerWidth,bottom:innerHeight,width:innerWidth,height:innerHeight}:source.getBoundingClientRect(),left=Number(r.left)||0,top=Number(r.top)||0,right=Number(r.right),bottom=Number(r.bottom);if(!Number.isFinite(right))right=left+(Number(r.width)||0);if(!Number.isFinite(bottom))bottom=top+(Number(r.height)||0);if(!isDocument){for(var parent=source.parentElement;parent;parent=parent.parentElement){var style=getComputedStyle(parent),pr=parent.getBoundingClientRect();if(/^(?:hidden|clip|auto|scroll)$/.test(style.overflowX)){left=Math.max(left,pr.left);right=Math.min(right,pr.right)}if(/^(?:hidden|clip|auto|scroll)$/.test(style.overflowY)){top=Math.max(top,pr.top);bottom=Math.min(bottom,pr.bottom)}}left=Math.max(0,left);top=Math.max(0,top);right=Math.min(innerWidth,right);bottom=Math.min(innerHeight,bottom)}var width=Math.max(0,right-left),height=Math.max(0,bottom-top),remainingTop=Math.max(0,el.scrollHeight-el.clientHeight-el.scrollTop),remainingLeft=Math.max(0,el.scrollWidth-el.clientWidth-el.scrollLeft);return {scrollTop:el.scrollTop,scrollLeft:el.scrollLeft,scrollHeight:el.scrollHeight,scrollWidth:el.scrollWidth,clientHeight:el.clientHeight,viewportHeight:el.clientHeight,clientWidth:el.clientWidth,viewportWidth:el.clientWidth,maxTop:Math.max(0,el.scrollHeight-el.clientHeight),maxLeft:Math.max(0,el.scrollWidth-el.clientWidth),remainingPx:remainingTop,atTop:el.scrollTop<=threshold,atBottom:remainingTop<=threshold,atLeft:el.scrollLeft<=threshold,atRight:remainingLeft<=threshold,scrollableY:el.scrollHeight>el.clientHeight,scrollableX:el.scrollWidth>el.clientWidth,documentScroller:isDocument,x:left+width/2,y:top+height/2,bounds:{x:left,y:top,width:width,height:height}}}';
       try {
         var response;
         if (objectId) {
           response = await senderForFrame(send, resolvedTarget.target.frameId)('Runtime.callFunctionOn', {
             objectId: objectId,
-            functionDeclaration: scrollInfoFunction,
-            arguments: [{ value: thresholdPx }],
-            returnByValue: true,
-          }, 5000);
+            functionDeclaration: scrollInfoRuntime.toString(),
+            arguments: [{ value: runtimeInput }],
+            returnByValue: true, awaitPromise: true,
+          }, timeoutMs);
         } else {
+          var queryExpression = containerSelector === 'html'
+            ? '[document.documentElement]'
+            : remoteQueryExpression({ selector: containerSelector });
           response = await send('Runtime.evaluate', {
-            expression: '(function(s,index,threshold,read){var list=document.querySelectorAll(s),i=Number(index);if(!Number.isInteger(i)||i===0)i=0;else if(i<0)i=list.length+i;else i-=1;var source=list[i]||null;return source?read.call(source,threshold):null})(' + JSON.stringify(containerSelector) + ',' + JSON.stringify(input.containerIndex) + ',' + JSON.stringify(thresholdPx) + ',' + scrollInfoFunction + ')',
-            returnByValue: true,
-          }, 5000);
+            expression: '(' + scrollInfoRuntime.toString() + ')(' + JSON.stringify(runtimeInput) + ',function(){return ' + queryExpression + '})',
+            returnByValue: true, awaitPromise: true,
+          }, timeoutMs);
         }
         ensureNotAborted(input.signal);
         if (response.exceptionDetails) throw response.exceptionDetails;
         var value = response.result && response.result.value || null;
-        if (!value) fail('TARGET_NOT_FOUND', '滚动容器不存在', { containerSelector: containerSelector, targetRef: targetRef });
+        if (!value) fail(targetRef ? 'TARGET_STALE' : 'TARGET_NOT_FOUND', '滚动容器不存在或已经脱离文档', { containerSelector: containerSelector, targetRef: targetRef });
         if (value && resolvedTarget) {
-          var documentContext = resolvedTarget.context || {};
-          var geometry = await frameGeometry(send, resolvedTarget.target.frameId, documentContext.viewport || {}, Object.create(null), input.signal);
-          ensureNotAborted(input.signal);
-          var transformedBounds = transformBounds(factContract.normalizeBounds(value.bounds), geometry.transform || identityTransform());
-          var viewportBounds = {
-            x: 0, y: 0,
-            width: Math.max(0, Number(documentContext.viewport && documentContext.viewport.width) || 0),
-            height: Math.max(0, Number(documentContext.viewport && documentContext.viewport.height) || 0),
-          };
-          var visibleBounds = intersectBounds(transformedBounds, geometry.clip || viewportBounds);
-          value.bounds = factContract.normalizeBounds(visibleBounds || transformedBounds);
+          if (resolvedTarget.target.frameId !== mainFrame.id) {
+            var viewportResponse = await send('Runtime.evaluate', {
+              expression: '({width:innerWidth,height:innerHeight})', returnByValue: true,
+            }, timeoutMs);
+            if (viewportResponse.exceptionDetails) throw viewportResponse.exceptionDetails;
+            var viewport = viewportResponse.result && viewportResponse.result.value || {};
+            var geometry = await frameGeometry(send, resolvedTarget.target.frameId, viewport, Object.create(null), input.signal);
+            ensureNotAborted(input.signal);
+            var transformedBounds = transformBounds(factContract.normalizeBounds(value.bounds), geometry.transform || identityTransform());
+            var viewportBounds = { x: 0, y: 0, width: Number(viewport.width) || 0, height: Number(viewport.height) || 0 };
+            value.bounds = intersectBounds(transformedBounds, geometry.clip || viewportBounds) || transformedBounds;
+          }
+          value.bounds = factContract.normalizeBounds(value.bounds);
           value.x = value.bounds.x + value.bounds.width / 2;
           value.y = value.bounds.y + value.bounds.height / 2;
           value.targetRef = resolvedTarget.targetRef;
@@ -2044,6 +2168,63 @@
         return value;
       } finally {
         if (objectId) await rawSender(senderForFrame(send, resolvedTarget.target.frameId))('Runtime.releaseObjectGroup', { objectGroup: 'page-perception-scroll' }, 5000).catch(function () {});
+      }
+    }
+
+    async function readScrollState(tabId, input) {
+      var parentSignal = input.signal;
+      ensureNotAborted(parentSignal);
+      var timeoutMs = Math.max(1000, Math.min(Number(input.timeoutMs) || 10000, 60000));
+      var deadline = Date.now() + timeoutMs;
+      var controller = new AbortController();
+      var signal = controller.signal;
+      function onAbort() { controller.abort(parentSignal.reason); }
+      if (parentSignal) parentSignal.addEventListener('abort', onAbort, { once: true });
+      var timer = setTimeout(function () {
+        controller.abort(new factContract.PageFactError('PAGE_STATE_UNAVAILABLE', '获取滚动状态超时', { timeoutMs: timeoutMs }));
+      }, timeoutMs);
+      try {
+        return await abortablePromise(sessions.withLease(tabId, {
+          owner: 'PagePerceptionEngine.scrollInfo', type: 'short', signal: signal,
+        }, async function (send) {
+          send = signalSender(send, signal);
+          var configuredStableMs = Number(input.stableMs);
+          var query = Object.assign({}, input, {
+            signal: signal,
+            stableMs: Math.max(0, Math.min(Number.isFinite(configuredStableMs) ? configuredStableMs : 800, 5000)),
+          });
+          function read() {
+            ensureNotAborted(signal);
+            query.timeoutMs = Math.max(1, deadline - Date.now());
+            return readScrollInfoWithSend(send, tabId, query);
+          }
+          if (query.containerTargetRef) return read();
+          // Frame-tree order starts with the main document. A positive index
+          // found there needs no child-frame contexts or remote node handles.
+          // Negative/random indexes require the complete candidate set.
+          var index = Number(query.containerIndex);
+          var needsAllFrames = Number.isInteger(index) && index < 0
+            || String(query.containerIndex || '').toLowerCase() === 'random';
+          if (!needsAllFrames) {
+            try { return await read(); }
+            catch (error) {
+              ensureNotAborted(signal);
+              if (String(error && error.code || '') !== 'TARGET_NOT_FOUND') throw error;
+            }
+          }
+          var container = await waitForTargetWithSend(send, tabId, {
+            selector: query.containerSelector, elementIndex: query.containerIndex,
+          }, {
+            timeoutMs: Math.max(0, deadline - Date.now()),
+            candidateLimit: needsAllFrames ? 0 : (Number.isInteger(index) && index > 0 ? index : 1),
+            visible: false, requireGeometry: false, signal: signal,
+          });
+          query.containerTargetRef = container.targetRef;
+          return read();
+        }), signal);
+      } finally {
+        clearTimeout(timer);
+        if (parentSignal) parentSignal.removeEventListener('abort', onAbort);
       }
     }
 
@@ -2499,41 +2680,7 @@
         if (!input.containerTargetRef && !input.containerSelector) {
           fail('ACTION_INVALID', 'scrollInfo 必须指定 containerSelector；读取整个页面时显式使用 "html"');
         }
-        return sessions.withLease(tabId, { owner: 'PagePerceptionEngine.scrollInfo', type: 'short', signal: input.signal || null }, async function (send) {
-          send = signalSender(send, input.signal);
-          var query = Object.assign({}, input);
-          if (!query.containerTargetRef && query.containerSelector) {
-            var container = await waitForTargetWithSend(send, tabId, { selector: query.containerSelector, elementIndex: query.containerIndex }, {
-              timeoutMs: input.timeoutMs,
-              visible: false,
-              signal: input.signal,
-            });
-            query.containerTargetRef = container.targetRef;
-          }
-          var info = await readScrollInfoWithSend(send, tabId, query);
-          if (!info) fail('TARGET_NOT_FOUND', '滚动容器不存在', { containerSelector: query.containerSelector || '' });
-          var configuredStableMs = Number(input.stableMs);
-          var stableMs = Math.max(0, Math.min(Number.isFinite(configuredStableMs) ? configuredStableMs : 800, 5000));
-          if (!info.atBottom || !stableMs) return info;
-
-          var stableSince = Date.now();
-          var deadline = stableSince + Math.max(1000, Math.min(Number(input.timeoutMs) || 10000, 60000));
-          var signature = [info.scrollHeight, info.clientHeight, info.maxTop].join(':');
-          while (Date.now() - stableSince < stableMs && Date.now() < deadline) {
-            ensureNotAborted(input.signal);
-            await abortableDelay(Math.max(1, Math.min(50, stableMs - (Date.now() - stableSince), deadline - Date.now())), input.signal);
-            var next = await readScrollInfoWithSend(send, tabId, query);
-            if (!next.atBottom) return next;
-            var nextSignature = [next.scrollHeight, next.clientHeight, next.maxTop].join(':');
-            if (nextSignature !== signature) {
-              signature = nextSignature;
-              stableSince = Date.now();
-            }
-            info = next;
-          }
-          info.atBottom = Date.now() - stableSince >= stableMs;
-          return info;
-        });
+        return readScrollState(tabId, input);
       }
       if (kind === 'diagnosticDomSnapshot') {
         return sessions.withLease(tabId, { owner: 'PagePerceptionEngine.diagnosticDomSnapshot', type: 'short', signal: input.signal || null }, async function (send) {

@@ -601,8 +601,20 @@
         for (var attempt = 0; attempt <= maxRetries; attempt += 1) {
           if (scope.signal.aborted) throw utilities.normalizeError(null, scope.signal);
           var response;
-          var serializedBody = JSON.stringify(request.body || {});
-          var trace = await beginTrace(Object.assign({ method: 'POST', rawBody: serializedBody }, request), attempt);
+          var body = request.body || {};
+          if (request.omitOutputLimits) {
+            body = Object.assign({}, body);
+            delete body.max_output_tokens;
+            delete body.max_tokens;
+            delete body.max_completion_tokens;
+          }
+          var serializedBody = JSON.stringify(body);
+          var diagnostic = request.summaryDiagnostics;
+          if (diagnostic) {
+            diagnostic.transportAttempts = (diagnostic.transportAttempts || 0) + 1;
+            diagnostic.outputTokenLimit = body.max_output_tokens ?? body.max_tokens ?? body.max_completion_tokens;
+          }
+          var trace = diagnostic ? null : await beginTrace(Object.assign({ method: 'POST', rawBody: serializedBody }, request), attempt);
           try {
             var requestFetch = root && root.PageAgentUserAgent
               ? function (url, init) { return root.PageAgentUserAgent.fetchModel(url, init, fetchImpl); }
@@ -613,6 +625,12 @@
               body: serializedBody,
               signal: scope.signal,
             });
+            if (diagnostic) {
+              diagnostic.httpStatus = response.status;
+              if (response.headers && typeof response.headers.get === 'function') {
+                diagnostic.providerRequestId = response.headers.get('x-request-id') || response.headers.get('request-id');
+              }
+            }
             if (trace) trace.responseCapture = captureResponse(response);
             if (!response.ok) {
               var httpError = await responseError(response);

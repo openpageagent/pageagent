@@ -107,7 +107,6 @@
     if (typeof resolveService !== 'function' || typeof resolveAssistant !== 'function') {
       throw new TypeError('ConversationRuntime requires resolveService and resolveAssistant');
     }
-    var coreFactory = requiredApi(deps.core, 'AgentCore', 'create').create({ resourceRuntime: resourceRuntime });
     var clock = typeof options.clock === 'function' ? options.clock : Date.now;
     var nextId = 0;
     var idGenerator = typeof options.idGenerator === 'function'
@@ -118,6 +117,9 @@
     var cryptoApi = options.crypto || root && root.crypto;
     var journalMaterializer = options.journalMaterializer
       || deps.materializer && deps.materializer.create({ journal: journal });
+    var coreFactory = requiredApi(deps.core, 'AgentCore', 'create').create({
+      resourceRuntime: resourceRuntime, journal: journal, journalMaterializer: journalMaterializer,
+    });
     if (!journalMaterializer || typeof journalMaterializer.getAllEvents !== 'function'
         || typeof journalMaterializer.collectRecordingContext !== 'function') {
       throw new TypeError('ConversationRuntime requires ConversationJournalMaterializer');
@@ -311,7 +313,9 @@
         input.recordingVisibleResourceUris = initialRecordingGrant.visibleResourceUris;
       }
       input.recordingContext = { recordings: recordingHandles };
-      var generationCore = coreFactory.createGeneration(input, lease, assistant);
+      var scheduleGrant = input.surface && input.surface.type === 'scheduled'
+        ? await resolveScheduleGrant(input) : [];
+      var generationCore = coreFactory.createGeneration(Object.assign({}, input, { scheduleGrant: scheduleGrant }), lease, assistant);
       var gateway = deps.provider.create({
         service: service,
         assistant: assistant,
@@ -331,6 +335,7 @@
         capabilityPolicy: deps.capability.create(),
         resourceRegistry: resourceRuntime.registry || resourceRuntime.router && resourceRuntime.router.registry,
         resourceContext: generationCore.securityContext,
+        setOffloadScope: generationCore.setOffloadScope,
         summaryPipeline: summaryPipeline,
         resolveRuntimeContext: generationCore.resolveRuntimeContext,
         tokenizer: options.tokenizer,
@@ -380,8 +385,6 @@
         crypto: cryptoApi,
         faultInjector: options.faultInjector,
       });
-      var scheduleGrant = input.surface && input.surface.type === 'scheduled'
-        ? await resolveScheduleGrant(input) : [];
       var runtimeInput = Object.assign({}, input, {
         service: service,
         allowedToolNames: generationCore.allowedToolNames,
@@ -662,7 +665,7 @@
           return { state: 'completed', result: interactionResult, call: call };
         }
       }
-      if (['GET', 'OPTIONS'].indexOf(call.name) !== -1) {
+      if (['GET', 'OPTIONS'].indexOf(call.name) !== -1 || call.name === 'POST' && requestTargetFromPlan(plan) === '/current/offloads') {
         return dispatchRecoveredCall(components, lease, plan, batchSnapshot, true);
       }
       var receipt;
@@ -723,6 +726,9 @@
       plans.sort(function (left, right) { return left.sequence - right.sequence; });
       var pending = plans.filter(function (plan) { return !results[plan.toolCallId]; });
       if (!pending.length) return { action: 'resume_model', recoveredToolCalls: 0 };
+      if (pending.some(function (plan) { return /^\/current\/(?:offloaded|offloads)(?:\?|$)/.test(requestTargetFromPlan(plan)); })) {
+        await components.contextBuilder.restoreOffloadScope(lease);
+      }
       var snapshots = Object.create(null);
       var snapshotList = [];
       async function snapshotForPlan(plan) {

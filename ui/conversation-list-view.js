@@ -206,9 +206,10 @@
     conversations: '对话', pages: '页面存档', 'url-triggers': 'URL 触发器',
     scripts: '脚本', config: '配置', skills: '技能', runs: '运行记录',
     schedules: '定时任务', knowledge: '知识', 'knowledge-settings': '知识设置',
-    assistants: '助手', apps: '应用', 'model-services': '模型服务', 'agent-settings': 'Agent 设置',
+    assistants: '助手', apps: '应用', 'model-services': '模型服务', 'agent-settings': '智能体设置',
     connections: '连接', 'mcp-servers': 'MCP 服务', 'mcp-calls': 'MCP 工具',
-    local: '本地文件与命令',
+    local: '本地操作', plugins: '插件', utilities: '内置工具',
+    'system-settings': '系统配置', 'mail-settings': '邮件配置',
     'image-artifacts': '图像产物',
   });
   var METHOD_VERBS = Object.freeze({ GET: '读取', POST: '提交', PUT: '替换', PATCH: '更新', DELETE: '删除', OPTIONS: '查询' });
@@ -232,23 +233,36 @@
   function indexedOperation(verb, noun) {
     return function (match) {
       var target = decodedSegment(match && match[1]);
-      return verb + noun + (target ? ' ' + target : '');
+      return verb + noun + (/^\d+$/.test(target) ? ' ' + target : '');
     };
   }
 
   // 与当前注册的 ARP route contracts 一一对应。操作名按语义命名，不能仅由
   // HTTP 动词猜测，应结合资源路径确定操作。
   var OPERATION_ROUTES = Object.freeze([
-    operationRoute(/^\/agent-settings$/, 'Agent 设置', { GET: '读取 Agent 设置', PATCH: '更新 Agent 设置' }),
+    operationRoute(/^\/agent-settings$/, '智能体设置', { GET: '读取智能体设置', PATCH: '更新智能体设置' }),
     operationRoute(/^\/apps$/, '应用列表', { GET: '读取应用列表', POST: '生成应用' }),
     operationRoute(/^\/apps\/capabilities$/, '应用能力', { GET: '读取应用能力' }),
+    operationRoute(/^\/apps\/capabilities\/ui\/icons$/, '应用图标', { GET: '读取应用图标目录' }),
+    operationRoute(/^\/apps\/capabilities\/ui\/[^/]+$/, '应用界面组件', { GET: '读取应用组件说明' }),
     operationRoute(/^\/apps\/dependency$/, '应用依赖', { GET: '读取应用依赖' }),
-    operationRoute(/^\/apps\/[^/]+$/, '应用', { GET: '读取应用', DELETE: '删除应用' }),
-    operationRoute(/^\/apps\/[^/]+\/draft$/, '应用草稿', { GET: '读取应用草稿', PUT: '保存应用' }),
+    operationRoute(/^\/apps\/[^/]+$/, '应用', { GET: '读取应用', PATCH: '更新应用信息', DELETE: '删除应用' }),
+    operationRoute(/^\/apps\/[^/]+\/permissions$/, '应用权限', { GET: '读取应用权限', PATCH: '调整应用权限' }),
+    operationRoute(/^\/apps\/[^/]+\/draft$/, '应用草稿', { GET: '读取应用草稿', PUT: '保存应用草稿', PATCH: '更新应用草稿' }),
+    operationRoute(/^\/apps\/[^/]+\/draft\/edits$/, '应用源码编辑', { POST: '修改应用源码片段' }),
+    operationRoute(/^\/apps\/[^/]+\/(?:draft|published)\/files$/, '应用源码文件列表', { GET: '读取应用源码文件列表' }),
+    operationRoute(/^\/apps\/[^/]+\/draft\/files\/[^/]+$/, '应用草稿文件', { GET: '读取应用草稿文件', PUT: '保存应用草稿文件', DELETE: '删除应用草稿文件' }),
+    operationRoute(/^\/apps\/[^/]+\/published\/files\/[^/]+$/, '应用发布文件', { GET: '读取应用发布文件' }),
+    operationRoute(/^\/apps\/[^/]+\/draft\/[^/]+$/, '应用草稿字段', { GET: '读取应用草稿字段' }),
+    operationRoute(/^\/apps\/[^/]+\/published\/[^/]+$/, '应用发布字段', { GET: '读取应用发布字段' }),
     operationRoute(/^\/apps\/[^/]+\/published$/, '应用发布版本', { GET: '读取应用发布版本' }),
     operationRoute(/^\/apps\/[^/]+\/publish$/, '应用发布', { POST: '发布应用' }),
+    operationRoute(/^\/apps\/[^/]+\/copy$/, '应用复制', { POST: '复制应用' }),
+    operationRoute(/^\/apps\/[^/]+\/open$/, '应用打开', { POST: '打开应用' }),
     operationRoute(/^\/apps\/[^/]+\/assets\/[^/]+$/, '应用资源', { PUT: '保存应用资源' }),
     operationRoute(/^\/apps\/[^/]+\/actions\/[^/]+\/runs$/, '应用动作', { POST: '运行应用动作' }),
+    operationRoute(/^\/apps\/[^/]+\/runs\/[^/]+$/, '应用任务状态', { GET: '查询应用任务状态' }),
+    operationRoute(/^\/apps\/[^/]+\/runs\/[^/]+\/stop$/, '应用任务停止', { POST: '停止应用任务' }),
     operationRoute(/^\/apps\/[^/]+\/data\/[^/]+$/, '应用数据', { GET: '读取应用数据', PUT: '保存应用数据', DELETE: '删除应用数据' }),
 
     operationRoute(/^\/assistants$/, '助手列表', { GET: '读取助手列表', POST: '新建助手' }),
@@ -268,10 +282,21 @@
     operationRoute(/^\/browser\/windows\/[^/]+$/, '窗口', { GET: '读取窗口', PATCH: '更新窗口', DELETE: '关闭窗口' }),
 
     operationRoute(/^\/config$/, '配置索引', { GET: '读取配置索引' }),
+    operationRoute(/^\/config\/extension$/, '扩展版本检查', { GET: '检查扩展更新' }),
+    operationRoute(/^\/config\/extension\/updates$/, '扩展更新', { POST: '更新扩展' }),
+    operationRoute(/^\/config\/deployment$/, '配置同步', { GET: '读取同步和备份状态' }),
+    operationRoute(/^\/config\/backup$/, '配置备份', { GET: '读取配置备份' }),
+    operationRoute(/^\/config\/restorations$/, '配置恢复', { POST: '恢复配置' }),
     operationRoute(/^\/config\/[^/]+$/, '配置分区', { GET: '读取配置分区' }),
 
-    operationRoute(/^\/connections$/, '连接列表', { GET: '读取连接列表' }),
-    operationRoute(/^\/connections\/[^/]+$/, '连接', { GET: '读取连接', PATCH: '更新连接' }),
+    operationRoute(/^\/connections$/, '连接列表', { GET: '读取连接列表', POST: '新建连接' }),
+    operationRoute(/^\/connections\/[^/]+$/, '连接', { GET: '读取连接', PATCH: '更新连接', DELETE: '删除连接' }),
+    operationRoute(/^\/connections\/[^/]+\/workspaces$/, '授权目录列表', { GET: '读取授权目录列表' }),
+    operationRoute(/^\/connections\/[^/]+\/workspaces\/[^/]+$/, '授权目录', { GET: '读取授权目录' }),
+    operationRoute(/^\/connections\/[^/]+\/clients$/, '客户端列表', { GET: '读取客户端列表' }),
+    operationRoute(/^\/connections\/[^/]+\/clients\/[^/]+\/arp$/, '客户端请求转发', { POST: '向客户端转发请求' }),
+    operationRoute(/^\/connections\/[^/]+\/clients\/[^/]+\/tools$/, '客户端工具列表', { GET: '查询客户端工具列表' }),
+    operationRoute(/^\/connections\/[^/]+\/clients\/[^/]+\/tools\/[^/]+\/calls$/, '客户端工具调用', { POST: '调用客户端工具' }),
     operationRoute(/^\/connections\/[^/]+\/attempts$/, '连接测试', { POST: '测试连接' }),
     operationRoute(/^\/connections\/[^/]+\/attempts\/[^/]+$/, '连接测试结果', { GET: '读取连接测试结果' }),
     operationRoute(/^\/connections\/[^/]+\/logs$/, '连接日志', { GET: '读取连接日志', DELETE: '清空连接日志' }),
@@ -285,6 +310,8 @@
     operationRoute(/^\/conversations\/[^/]+\/messages$/, '对话消息', { POST: '发送用户消息' }),
 
     operationRoute(/^\/current\/date$/, '当前日期', { GET: '读取当前日期' }),
+    operationRoute(/^\/current\/offloaded$/, '已卸载的对话详情', { GET: '读取已卸载的对话详情' }),
+    operationRoute(/^\/current\/offloads$/, '话题治理', { GET: '读取可卸载的对话记录', POST: '卸载所选对话记录' }),
     operationRoute(/^\/current\/now$/, '当前时间', { GET: '读取当前日期和时间' }),
 
     operationRoute(/^\/flow-groups$/, '流程组列表', { GET: '读取流程组列表', POST: '新建流程组' }),
@@ -303,11 +330,27 @@
     operationRoute(/^\/knowledge\/[^/]+$/, '知识', { GET: '读取知识', PUT: '替换知识', PATCH: '更新知识', DELETE: '删除知识' }),
     operationRoute(/^\/knowledge-settings$/, '知识设置', { GET: '读取知识设置', PATCH: '更新知识设置' }),
 
-    operationRoute(/^\/local\/read$/, '文件读取', { POST: '读取文件' }),
-    operationRoute(/^\/local\/write$/, '文件写入', { POST: '写入文件' }),
-    operationRoute(/^\/local\/delete$/, '文件删除', { POST: '删除文件' }),
-    operationRoute(/^\/local\/grep$/, '文件内容查找', { POST: '查找文件内容' }),
-    operationRoute(/^\/local\/bash$/, 'Bash 命令', { POST: '执行 Bash' }),
+    operationRoute(/^\/local$/, '本地操作', { GET: '查询本地操作能力' }),
+    operationRoute(/^\/local\/connections\/[^/]+$/, '本地连接', { GET: '读取本地连接信息' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/environment$/, '本地环境', { GET: '读取本地运行环境' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/workspaces\/[^/]+$/, '工作目录', { GET: '读取工作目录信息' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/workspaces\/[^/]+\/disk$/, '磁盘空间', { GET: '查询磁盘空间' }),
+    operationRoute(/^\/local\/(?:connections\/[^/]+\/workspaces\/[^/]+\/)?read$/, '文件读取', { POST: '读取文件' }),
+    operationRoute(/^\/local\/(?:connections\/[^/]+\/workspaces\/[^/]+\/)?write$/, '文件写入', { POST: '写入文件' }),
+    operationRoute(/^\/local\/(?:connections\/[^/]+\/workspaces\/[^/]+\/)?delete$/, '文件删除', { POST: '删除文件' }),
+    operationRoute(/^\/local\/(?:connections\/[^/]+\/workspaces\/[^/]+\/)?grep$/, '文件内容查找', { POST: '查找文件内容' }),
+    operationRoute(/^\/local\/(?:connections\/[^/]+\/workspaces\/[^/]+\/)?bash$/, '本地命令', { POST: '执行本地命令' }),
+    operationRoute(/^\/local\/(?:connections\/[^/]+\/workspaces\/[^/]+\/)?locate$/, '图像定位', { POST: '定位屏幕图像' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/desktop\/keyboard$/, '键盘操作', { POST: '操作键盘' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/desktop\/mouse$/, '鼠标操作', { POST: '操作鼠标' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/desktop\/clipboard$/, '剪贴板操作', { POST: '访问剪贴板' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/desktop\/screenshot$/, '桌面截图', { POST: '截取桌面画面' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/desktop\/application$/, '桌面应用', { POST: '访问桌面应用' }),
+    operationRoute(/^\/local\/connections\/[^/]+\/desktop\/window$/, '桌面窗口', { POST: '访问桌面窗口' }),
+
+    operationRoute(/^\/mail-settings$/, '邮件配置', { GET: '读取邮件配置', PATCH: '更新邮件配置' }),
+    operationRoute(/^\/mail-settings\/status$/, '邮件服务状态', { GET: '查询邮件服务状态' }),
+    operationRoute(/^\/mail-settings\/test-send$/, '测试邮件', { POST: '发送测试邮件' }),
 
     operationRoute(/^\/mcp-calls$/, 'MCP 调用列表', { GET: '读取 MCP 调用列表' }),
     operationRoute(/^\/mcp-calls\/[^/]+$/, 'MCP 调用结果', { GET: '读取 MCP 调用结果' }),
@@ -331,6 +374,7 @@
 
     operationRoute(/^\/page\/current$/, '页面内容', { GET: '读取页面内容' }),
     operationRoute(/^\/page\/clicks$/, '页面点击', { POST: '点击页面元素' }),
+    operationRoute(/^\/page\/drags$/, '页面拖动', { POST: '拖动页面元素' }),
     operationRoute(/^\/page\/fills$/, '页面填写', { POST: '填写页面元素' }),
     operationRoute(/^\/page\/selections$/, '页面选择', { POST: '选择页面元素' }),
     operationRoute(/^\/page\/element$/, '页面元素', { GET: '读取页面元素' }),
@@ -346,12 +390,25 @@
     operationRoute(/^\/pages$/, '页面存档列表', { GET: '读取页面存档列表', POST: '新建页面存档' }),
     operationRoute(/^\/pages\/[^/]+$/, '页面存档', { GET: '读取页面存档', PATCH: '更新页面存档', DELETE: '删除页面存档' }),
 
+    operationRoute(/^\/plugins$/, '插件列表', { GET: '读取插件列表', POST: '创建插件' }),
+    operationRoute(/^\/plugins\/authoring$/, '插件开发', { GET: '读取插件开发说明' }),
+    operationRoute(/^\/plugins\/contributions$/, '插件扩展项', { GET: '读取插件扩展项' }),
+    operationRoute(/^\/plugins\/[^/]+$/, '插件', { GET: '读取插件信息', POST: '更新插件', DELETE: '删除插件' }),
+    operationRoute(/^\/plugins\/[^/]+\/configuration$/, '插件配置', { POST: '更新插件配置' }),
+    operationRoute(/^\/plugins\/[^/]+\/copies$/, '插件复制', { POST: '复制插件' }),
+    operationRoute(/^\/plugins\/[^/]+\/files$/, '插件文件列表', { GET: '读取插件文件列表' }),
+    operationRoute(/^\/plugins\/[^/]+\/files\/[^/]+$/, '插件文件', { GET: '读取插件文件', PUT: '保存插件文件', DELETE: '删除插件文件' }),
+    operationRoute(/^\/plugins\/[^/]+\/edits$/, '插件源码编辑', { POST: '修改插件源码片段' }),
+    operationRoute(/^\/plugin-[^/]+\/capabilities\/[^/]+$/, '插件', { GET: '读取插件能力说明', POST: '调用插件能力' }),
+
     operationRoute(/^\/recordings\/[^/]+$/, '页面操作录制', { GET: '读取页面操作录制' }),
 
     operationRoute(/^\/runs$/, '运行记录列表', { GET: '读取运行记录列表', DELETE: '清理运行记录' }),
     operationRoute(/^\/runs\/[^/]+$/, '运行记录', { GET: '读取运行记录', DELETE: '删除运行记录' }),
     operationRoute(/^\/runs\/[^/]+\/debug-snapshot$/, '运行调试快照', { GET: '读取运行调试快照' }),
     operationRoute(/^\/runs\/[^/]+\/report$/, '运行报告', { GET: '读取运行报告' }),
+    operationRoute(/^\/runs\/[^/]+\/stop$/, '运行停止', { POST: '停止运行' }),
+    operationRoute(/^\/runs\/[^/]+\/continue$/, '运行恢复', { POST: '继续运行' }),
 
     operationRoute(/^\/schedules$/, '定时任务列表', { GET: '读取定时任务列表', POST: '新建定时任务' }),
     operationRoute(/^\/schedules\/[^/]+$/, '定时任务', { GET: '读取定时任务', PATCH: '更新定时任务', DELETE: '删除定时任务' }),
@@ -366,6 +423,33 @@
     operationRoute(/^\/skills\/[^/]+\/instructions$/, '技能说明', { GET: '读取技能说明' }),
     operationRoute(/^\/skills\/[^/]+\/resources$/, '技能资源列表', { GET: '读取技能资源列表' }),
     operationRoute(/^\/skills\/[^/]+\/resources\/[^/]+$/, '技能资源', { GET: '读取技能资源' }),
+
+    operationRoute(/^\/system-settings$/, '系统配置', { GET: '读取系统配置', PATCH: '更新系统配置' }),
+    operationRoute(/^\/utilities$/, '内置工具', { GET: '查看工具列表和参数' }),
+    operationRoute(/^\/utilities\/[^/]+$/, '内置工具', { GET: '查看工具参数' }),
+    operationRoute(/^\/utilities\/json\/format$/, 'JSON 格式化', { POST: '格式化 JSON' }),
+    operationRoute(/^\/utilities\/json\/minify$/, 'JSON 压缩', { POST: '压缩 JSON' }),
+    operationRoute(/^\/utilities\/json\/sort$/, 'JSON 排序', { POST: '排序 JSON 键名' }),
+    operationRoute(/^\/utilities\/json\/repair$/, 'JSON 修复', { POST: '修复 JSON' }),
+    operationRoute(/^\/utilities\/json\/schema$/, 'JSON 校验', { POST: '校验 JSON 结构' }),
+    operationRoute(/^\/utilities\/json\/(?:jsonpath|jmespath)$/, 'JSON 查询', { POST: '查询 JSON 数据' }),
+    operationRoute(/^\/utilities\/json\/to-code$/, '类型代码生成', { POST: '从 JSON 生成类型代码' }),
+    operationRoute(/^\/utilities\/code\/format$/, '代码格式化', { POST: '格式化代码' }),
+    operationRoute(/^\/utilities\/code\/minify$/, '代码压缩', { POST: '压缩代码' }),
+    operationRoute(/^\/utilities\/base64\/encode$/, 'Base64 编码', { POST: '编码为 Base64' }),
+    operationRoute(/^\/utilities\/base64\/decode$/, 'Base64 解码', { POST: '解码 Base64' }),
+    operationRoute(/^\/utilities\/url\/encode$/, 'URL 编码', { POST: '编码 URL' }),
+    operationRoute(/^\/utilities\/url\/decode$/, 'URL 解码', { POST: '解码 URL' }),
+    operationRoute(/^\/utilities\/url-parse\/parse$/, 'URL 解析', { POST: '解析 URL' }),
+    operationRoute(/^\/utilities\/hash\/(?:digest|all)$/, '哈希计算', { POST: '计算哈希摘要' }),
+    operationRoute(/^\/utilities\/jwt\/decode$/, 'JWT 解析', { POST: '解析 JWT' }),
+    operationRoute(/^\/utilities\/qr-code\/generate$/, '二维码生成', { POST: '生成二维码' }),
+    operationRoute(/^\/utilities\/qr-code\/parse$/, '二维码解析', { POST: '解析二维码' }),
+    operationRoute(/^\/utilities\/uuid\/v[134567]$/, 'UUID 生成', { POST: '生成 UUID' }),
+    operationRoute(/^\/utilities\/time\/timestamp$/, '时间戳转换', { POST: '转换时间戳' }),
+    operationRoute(/^\/utilities\/text\/statistics$/, '文本统计', { POST: '统计文本' }),
+    operationRoute(/^\/utilities\/diffs\/(?:lines|words|characters)$/, '文本比较', { POST: '比较文本差异' }),
+    operationRoute(/^\/utilities\/[^/]+\/[^/]+$/, '内置工具', { POST: '执行内置工具' }),
 
     operationRoute(/^\/url-triggers$/, 'URL 触发器列表', { GET: '读取 URL 触发器列表', POST: '新建 URL 触发器' }),
     operationRoute(/^\/url-triggers\/[^/]+$/, 'URL 触发器', { GET: '读取 URL 触发器', PUT: '替换 URL 触发器', PATCH: '更新 URL 触发器', DELETE: '删除 URL 触发器' }),
@@ -395,20 +479,24 @@
     var queryIndex = rawUri.indexOf('?');
     var query = queryIndex === -1 ? '' : rawUri.slice(queryIndex + 1);
     uri = queryIndex === -1 ? rawUri : rawUri.slice(0, queryIndex);
-    if (!METHOD_VERBS[method] || uri.charAt(0) !== '/') return '';
+    if (!hasOwn(METHOD_VERBS, method) || uri.charAt(0) !== '/') return '';
     if (uri.length > 1) uri = uri.replace(/\/+$/, '');
     var seg = uri.split('/').filter(Boolean);
     if (!seg.length) return method === 'OPTIONS' ? '查询可用能力' : '';
     var matched = matchedOperationRoute(uri);
+    var label = hasOwn(RESOURCE_LABELS, seg[0]) ? RESOURCE_LABELS[seg[0]] : '';
     if (method === 'OPTIONS') {
-      if (seg[0] === 'local') return '查询本地能力';
       if (uri === '/capabilities') return '查询可用能力';
-      var scopeLabel = matched && matched.route.capabilityLabel
-        || (seg[0] === 'page' ? '页面' : seg[0] === 'browser' ? '浏览器' : RESOURCE_LABELS[seg[0]])
-        || uri;
-      return '查询' + scopeLabel + '能力';
+      if (uri === '/current/offloaded') return '获取已卸载详情查询契约';
+      var scopeLabel = matched && matched.route.capabilityLabel || label || '资源';
+      return '查询' + scopeLabel + (scopeLabel.endsWith('能力') ? '' : '能力');
     }
     if (matched) {
+      if (method === 'GET' && uri === '/current/offloaded') {
+        var detailRole = queryParameter(query, 'role');
+        var detailName = detailRole === 'tool' ? '已卸载的工具结果' : detailRole === 'summary' ? '已卸载的摘要' : '已卸载的对话详情';
+        return (queryParameter(query, 'q') ? '检索' : '读取') + detailName;
+      }
       if (method === 'GET' && /^\/flows\/[^/]+$/.test(uri)) {
         if (queryParameter(query, 'view') === 'validation') return '读取流程验证结果';
       }
@@ -426,23 +514,22 @@
       if (typeof operation === 'function') return operation(matched.match);
       if (operation) return operation;
     }
-    // 新增路由尚未来得及补专名时仍展示真实方法与 URI，绝不回退成
-    // “资源操作”这种无法判断正在做什么的标题。
-    var label = RESOURCE_LABELS[seg[0]];
-    return METHOD_VERBS[method] + (label ? label + ' ' : '资源 ') + uri;
+    return METHOD_VERBS[method] + (label ? label + '相关' : '') + (method === 'POST' ? '请求' : '资源');
   }
 
   function toolTitle(name) {
     name = trimmed(name).toUpperCase();
     if (name === 'ASK_USER') return '请求用户输入';
-    var method = name.toUpperCase();
-    if (TOOL_PREPARATION_LABELS[method]) return TOOL_PREPARATION_LABELS[method];
-    return name ? '调用工具 ' + name : '工具调用';
+    if (TOOL_PREPARATION_LABELS[name]) return TOOL_PREPARATION_LABELS[name];
+    return '工具调用';
   }
 
   function toolOperation(data) {
     data = data || {};
     var args = isRecord(data.arguments) ? data.arguments : {};
+    if (trimmed(data.method || data.name).toUpperCase() === 'POST' && args.uri === '/current/offloads' && args.body && args.body.action === 'summarize') {
+      return '卸载并摘要所选对话记录';
+    }
     // requestTarget 保留 query（view/mode 等功能细分）；canonicalUri 是
     // 解析后的纯 path，只作兜底，避免执行结果卡片丢失操作细分。
     return describeOperation(data.method || data.name, data.requestTarget || args.uri || data.canonicalUri);
@@ -451,6 +538,7 @@
   function updateToolCardValue(projected) {
     var value = {};
     if (hasOwn(projected, 'call')) value.call = clone(projected.call);
+    else if (projected.requestTarget) value.requestTarget = projected.requestTarget;
     if (hasOwn(projected, 'result')) value.result = clone(projected.result);
     if (Object.keys(value).length) projected.codeValue = value;
     return projected;
@@ -532,6 +620,9 @@
       text: '',
       status: trimmed(event.status),
     };
+    if (type.startsWith('tool_execution_') && (data.requestTarget || data.canonicalUri)) {
+      projected.requestTarget = data.requestTarget || data.canonicalUri;
+    }
     if (type === 'steering_message_consumed') {
       var sourceSequence = Math.max(0, Number(data.sourceSequence) || 0);
       if (sourceSequence) projected.sequence = sourceSequence;
@@ -592,8 +683,8 @@
         try { slashArguments = JSON.parse(slashArguments); } catch (_) {}
       }
       projected.toolCallId = slashToolCallId;
-      projected.title = toolTitle(slashName);
-      projected.operation = toolOperation({ name: slashName, arguments: slashArguments || {} });
+      projected.operation = toolOperation({ name: slashName, arguments: slashArguments || {}, requestTarget: data.requestTarget, canonicalUri: data.canonicalUri });
+      projected.title = projected.operation || toolTitle(slashName);
       if (type === 'tool/result') {
         projected.kind = 'tool-result';
         var normalizedTerminal = Object.assign({}, event, { type: 'tool_execution_completed', payload: data });
@@ -632,9 +723,8 @@
       projected.kind = 'tool';
       projected.operation = toolOperation(data);
       projected.title = projected.operation || toolTitle(data.name || data.method);
-      projected.text = projected.operation
-        ? '正在执行：' + projected.operation
-        : [trimmed(data.method), trimmed(data.canonicalUri)].filter(Boolean).join(' ');
+      projected.text = projected.operation ? '正在执行：' + projected.operation : projected.title;
+      updateToolCardValue(projected);
       projected.status = 'running';
     } else if (type === 'tool_execution_completed') {
       projected.kind = 'tool-result';
@@ -707,6 +797,13 @@
       if (!projected.text) return null;
     }
     if (!projected.text && projected.kind === 'assistant') return null;
+    if ((!projected.generationId || !projected.modelRequestId)
+        && (type === 'model_response_completed' || type === 'model_request_failed')) {
+      projected.requestMetrics = requestMetrics(null, data.usage);
+    }
+    if (!projected.generationId && TERMINAL_TYPES[type] && data.usage) {
+      projected.requestMetrics = requestMetrics(data.counters && data.counters.modelRequestCount, data.usage);
+    }
     return projected;
   }
 
@@ -958,13 +1055,121 @@
     }).filter(function (item) { return !!item.text; });
   }
 
-  function projectPage(page) {
+  function requestMetrics(number, usage) {
+    function tokens(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
+    if (!isRecord(usage) || usage.estimated === true) usage = {};
+    var input = tokens(usage.inputTokens);
+    var output = tokens(usage.outputTokens);
+    var read = tokens(usage.cacheReadTokens);
+    var readKnown = usage.cacheReadKnown === true || (usage.cacheReadKnown === undefined && read > 0);
+    var write = tokens(usage.cacheWriteTokens);
+    var total = tokens(usage.totalTokens);
+    if (input !== null && read !== null && write !== null) input += read + write;
+    else if (total !== null && output !== null && total >= output) input = total - output;
+    else if (input !== null && read !== null && !hasOwn(usage, 'cacheWriteTokens')) input += read;
+    else input = null;
+    if (usage.estimated === false && input === 0 && output === 0 && total === 0 && usage.reasoningTokens === 0) {
+      input = output = null;
+    }
+    return {
+      number: Number.isSafeInteger(number) && number > 0 ? number : null,
+      input: input,
+      output: output,
+      cache: readKnown && input > 0 && read !== null && read <= input ? Math.round(100 * read / input) : null,
+    };
+  }
+
+  function attachRequestMetrics(events, projected, metadata) {
+    var generations = new Map();
+    var active = metadata && metadata.activeGeneration;
+    var rowPriority = { tool: 1, 'tool-result': 1, reasoning: 2, assistant: 3 };
+    function generationFor(id) {
+      if (!generations.has(id)) generations.set(id, { requests: new Map(), offset: null });
+      return generations.get(id);
+    }
+    function requestFor(generation, id) {
+      if (!generation.requests.has(id)) {
+        generation.last = { index: generation.requests.size + 1 };
+        generation.requests.set(id, generation.last);
+      }
+      return generation.requests.get(id);
+    }
+    events.forEach(function (event) {
+      if (!event) return;
+      var data = payload(event);
+      var generationId = trimmed(event.generationId || data.generationId);
+      if (!generationId) return;
+      var generation = generationFor(generationId);
+      var type = event.type;
+      if (type === 'generation_started' || type === 'user_message_appended') generation.offset = 0;
+      if (/^(?:model_request_started|model_response_completed|model_request_failed|model_request_interrupted)$/.test(type)) {
+        if (data.purpose === 'summary' || data.request && data.request.purpose === 'summary') return;
+        var id = trimmed(event.modelRequestId || data.modelRequestId || data.requestId);
+        if (id) {
+          var request = requestFor(generation, id);
+          if (type === 'model_response_completed' || type === 'model_request_failed') request.usage = data.usage;
+        } else generation.last = null;
+      }
+      var counters = active && active.generationId === generationId && event.sequence === metadata.lastSequence
+        ? active.counters : null;
+      if (TERMINAL_TYPES[type]) {
+        counters = data.counters || counters;
+        generation.terminalCount = counters && counters.modelRequestCount;
+        generation.terminalUsage = data.usage;
+      }
+      var count = counters && counters.modelRequestCount;
+      if (generation.offset === null && Number.isSafeInteger(count) && count >= generation.requests.size) {
+        generation.offset = count - generation.requests.size;
+      }
+    });
+    projected.forEach(function (row) {
+      if (!row.generationId) return;
+      var generation = generationFor(row.generationId);
+      if (TERMINAL_TYPES[row.canonicalType]) {
+        var last = generation.last;
+        if (last && generation.terminalCount > 0 && generation.offset + last.index !== generation.terminalCount) last = null;
+        if (last && (row.canonicalType === 'generation_completed' || !last.row)) {
+          last.row = row;
+          last.priority = 5;
+          if (!isRecord(last.usage) || !Object.keys(last.usage).length) last.usage = generation.terminalUsage;
+        } else if (!last && (generation.terminalCount > 0 || generation.terminalUsage)) {
+          row.requestMetrics = requestMetrics(generation.terminalCount || null, generation.terminalUsage);
+        }
+        return;
+      }
+      if (!row.modelRequestId) return;
+      var request = generation.requests.get(row.modelRequestId);
+      if (!request && row.__live) {
+        request = requestFor(generation, row.modelRequestId);
+        request.index = null;
+      }
+      if (!request) return;
+      var priority = row.canonicalType === 'model_request_failed' || row.canonicalType === 'model_response_completed'
+        ? 4 : rowPriority[row.kind] || 0;
+      if (priority > (request.priority || 0)) {
+        request.row = row;
+        request.priority = priority;
+      }
+    });
+    generations.forEach(function (generation) {
+      generation.requests.forEach(function (request) {
+        if (!request.row) return;
+        var number = generation.offset === null || request.index === null ? null : generation.offset + request.index;
+        request.row.requestMetrics = requestMetrics(number, request.usage);
+      });
+    });
+  }
+
+  function projectPage(page, metadata) {
     page = page || {};
+    var events = Array.isArray(page.events) ? page.events : [];
+    var projected = mergeProjected(events, page.streamBuffers || [], page.preferences || {});
+    attachRequestMetrics(events, projected, metadata);
     // Runtime transport already gives the UI its own snapshot. Deep-cloning the
     // complete page here duplicated every payload before projecting its events.
     return Object.assign({}, page, {
-      projectedEvents: mergeProjected(page.events || [], page.streamBuffers || [], page.preferences || {}),
-      pendingSteeringMessages: pendingSteeringMessages(page.events || []),
+      projectedEvents: projected,
+      pendingSteeringMessages: pendingSteeringMessages(events),
     });
   }
 

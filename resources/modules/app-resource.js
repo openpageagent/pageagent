@@ -21,6 +21,13 @@
   var saveBody = C.object({ name: body.properties.name, slug: body.properties.slug, icon: body.properties.icon, description: body.properties.description, code: C.codeSchema }, ['name', 'code']);
   var metadataPatch = C.object({ name: body.properties.name, slug: body.properties.slug, icon: body.properties.icon, description: body.properties.description });
   metadataPatch.minProperties = 1;
+  var permissionPatch = C.object({
+    generation: { type: 'integer', minimum: 1, description: '目标应用最新 permissions.generation' },
+    resource: { type: 'string', minLength: 1, description: 'permissions.resourceCatalog 中的单个 name，例如 page.javascript' },
+    granted: { type: 'boolean', description: 'true 授予，false 撤销，其他权限保持不变' },
+    confirmed: { type: 'boolean', const: true, description: '仅在用户明确同意为该应用变更这项权限后填写。创建或修改应用不代表同意授权。' }
+  }, ['generation', 'resource', 'granted', 'confirmed']);
+  var PERMISSION_GUIDANCE = '功能声明不会授予模块权限。新建后和已有应用均先 GET /apps/{appId} 查看 permissions.enabled、resources 和 generation。仅当用户明确授权目标应用及具体变更时，外部 HTTP MCP 操作者可通过 OPTIONS /apps/{appId}/permissions 查询单项 PATCH 契约，保存后重新 GET 应用核实。应用代码不能自行授权。其他情况使用配置中心权限设置。';
   var codePatch = C.object(C.codeSchema.properties);
   codePatch.minProperties = 1;
   var AUTO_DIFF_MAX_CHARS = Source.AUTO_DIFF_MAX_CHARS;
@@ -43,12 +50,13 @@
   var routes = [];
   function route(template, type, methods, options) {
     options = options || {};
-    routes.push(S.route({ template: template, resourceType: type, relation: 'apps', summary: C.guidance, tags: ['apps', '应用'], entryWeights: { global: 30 }, guidance: [C.guidance, C.parameterGuidance].concat(options.guidance || []), affordances: options.affordances, methods: methods }));
+    routes.push(S.route({ template: template, resourceType: type, relation: 'apps', summary: C.guidance, tags: ['apps', '应用'], entryWeights: { global: 30 }, guidance: [C.guidance, C.parameterGuidance].concat(options.guidance || []), affordances: options.affordances, visible: options.visible, methods: methods }));
   }
   route('/apps', 'AppCollection', {
     GET: S.read(C.object({ prefix: { type: 'string' }, sort: { type: 'string', enum: ['used', 'updated'] }, cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 100 } }), 'apps.read', 'apps', '按名称前缀、最近使用或更新分页查询应用，返回应用生成知识入口'),
     POST: S.create(body, 'apps.write', 'apps', '创建完整草稿并返回应用摘要与预览入口')
   }, {
+    guidance: [PERMISSION_GUIDANCE],
     affordances: [{
       method: 'GET', href: '/apps', rel: 'app-development',
       title: '用户可在任意对话阶段要求创建、编辑或修复应用；意图明确后读取 /apps 或目标应用，当前上下文缺少完整生成指引时再读取。同一对话复用已读指引，无需每轮重读或重新开始对话。'
@@ -69,8 +77,27 @@
       '仅修改名称、应用别名、图标或描述时使用本资源 PATCH，无需读取源码。修改源码、主题、功能声明或依赖时，先读取本应用最新摘要与权限，再通过 /apps/{appId}/draft/{field} 独立读取待修改字段；已发布版本用 /apps/{appId}/published/{field}。',
       '源码修改保存到草稿，不改变已发布版本；发布按用户意图单独执行。草稿预览使用实例内的临时数据，发布页使用正式业务数据。',
       '单独修改图标：先 GET /apps/capabilities/ui/icons，从返回的 icons 中选择 ID，再以本应用最新 ETag 和 idempotencyKey 提交 PATCH，patch 仅包含 {"icon":"所选图标 ID"}。立即生效，无需保存草稿或发布；目录外的图标会被拒绝。',
-      '功能声明不等于实际授权，权限由用户在配置中心独立调整；SDK 执行器在每次调用时按最新权限校验。'
+      PERMISSION_GUIDANCE
     ]
+  });
+  route('/apps/{appId}/permissions', 'AppPermissions', {
+    GET: S.read(S.EMPTY_QUERY, 'apps.read', 'app-permissions', '读取应用名称、当前授权、权限代次和应用 ETag'),
+    PATCH: S.method(permissionPatch, {
+      safety: 'privileged', idempotency: 'keyed', permissions: ['apps.read', 'apps.write'],
+      preconditions: ['if-match'], patchMediaTypes: S.PATCH_MEDIA_TYPES, relation: 'app-permissions',
+      summary: '仅外部 HTTP MCP 操作者可按用户明确授权调整自建应用的一项模块权限，立即作用于草稿和发布版，返回最新权限',
+      guidance: [
+        '目标连接须允许读取、创建／修改和执行，并允许所授模块的操作。先说明权限范围和风险，已获明确授权无需重复确认。不能因缺权、创建或更新代码自动恢复用户撤销的权限。',
+        '使用 GET /apps/{appId} 返回的 ETag 作为 preconditions.ifMatch，携带幂等键。patch 示例 {"generation":7,"resource":"page.javascript","granted":true,"confirmed":true}，代次须取实时值。SDK 关闭时不能授予。冲突时重新核对用户意图和最新权限，禁止盲重试。',
+        'GET /page/current 和 /page/element 只需 page.read。POST /page/javascript-executions 即使 mode=read 也需要 page.javascript，该权限同时允许写入模式。'
+      ]
+    })
+  }, {
+    visible: function (context, _href, method) {
+      var permissions = context.remoteArpPermissions;
+      return method !== 'PATCH' || context.sourcePrincipalTransport === 'http' && context.sourcePrincipal === 'http:operator'
+        && !!(permissions && permissions.read && permissions.write && permissions.execute);
+    }
   });
   route('/apps/{appId}/draft', 'AppDraft', {
     GET: S.read(S.EMPTY_QUERY, 'apps.read', 'app-draft', '读取完整草稿；独立读取或搜索请使用 /apps/{appId}/draft/{field}'),
@@ -209,14 +236,14 @@
               none: C.noParameters()
             },
             describe: 'await PageAgent.apps.describe(appId) 返回已发布动作声明数组，包含 name、inputSchema、outputSchema；需 apps.read',
-            open: 'await PageAgent.apps.open(appId,input?,{idempotencyKey}?) 返回 {tabId,url}；仅打开发布版，提供 input 时新建标签页；JSON 参数写入 URL hash，编码后最多 16 KiB；需 apps.execute。目标参数约定见 GET /apps/{appId} 的 slots.published.parameters；对话通过 POST /apps/{appId}/open 的 body.input 传参，按 schema 校验。缺少声明时默认 mode=none，允许省略 input 或传 {}，不执行参数处理，拒绝非空参数。打开成功不代表页面处理成功。多个离线工具的计算可先通过 /utilities 串联，再将文本结果填入目标工具页面',
+            open: 'await PageAgent.apps.open(appId,input?,{idempotencyKey}?) 返回 {tabId,url}；仅打开发布版，提供 input 时新建标签页；JSON 参数写入 URL hash，编码后最多 16 KiB；需 apps.execute。目标参数约定见 GET /apps/{appId} 的 slots.published.parameters；对话通过 POST /apps/{appId}/open 的 body.input 传参，按 schema 校验。缺少声明时默认 mode=none，允许省略 input 或传 {}，不执行参数处理，拒绝非空参数。打开成功不代表页面处理成功。可先通过 /utilities 串联多个内置工具，再将文本结果填入目标工具页面',
             run: 'await PageAgent.apps.run(appId,name,input?,{idempotencyKey}?) 返回 Run 引用，不等待完成；无需打开目标页面；需 apps.execute 和目标应用的动作授权',
             status: 'await PageAgent.apps.status(appId,runId) 返回 status、output、error、outputValidation 或 outputRef；仅接受属于目标应用的 Run；需 apps.read',
             cancel: 'await PageAgent.apps.cancel(appId,runId,{idempotencyKey}?) 请求取消目标应用的 Run；需 apps.execute',
             dependencies: '固定依赖沿用 code.dependencies 的 {uri:"/apps/<appId>",fingerprint}；打开或启动动作时校验已声明的目标依赖，变化时报 DEPENDENCY_CHANGED。未声明时使用目标最新发布版。所有 appId 使用实际 ID，不使用 slug。',
             errors: '这些便捷方法返回业务数据，失败时抛出带 code 的异常；ARP 错误保留 error.receipt。一次操作的幂等键由调用方保存后用于重试；超时或断线不能据此判断操作未执行。'
           },
-          resources: 'PageAgent.resources.request(method, request)；method 为 GET/POST/PUT/PATCH/DELETE/OPTIONS，request 使用对应 ARP 输入契约，返回完整 ARP 响应（须检查 error、receipt、primary、capabilities）。离线工具目录 GET /utilities，执行 POST /utilities/{tool}/{operation}，body 只含 input/options，地址见工具的 operationUris；分别需要 utilities.read、utilities.execute；应用与流程节点共用实现', events: 'PageAgent.onChange(listener)', assets: 'PageAgent.asset("assets/name") 返回当前应用主题资源的 Blob URL'
+          resources: 'PageAgent.resources.request(method, request)；method 为 GET/POST/PUT/PATCH/DELETE/OPTIONS，request 使用对应 ARP 输入契约，返回完整 ARP 响应（须检查 error、receipt、primary、capabilities）。GET /utilities 查看工具列表和参数，需 utilities.read。POST /utilities/{tool}/{operation} 执行内置工具，需 utilities.execute，body 只含 input/options，地址见工具的 operationUris，应用与流程节点共用实现。带 pluginId 的条目按插件契约和权限调用。', events: 'PageAgent.onChange(listener)', assets: 'PageAgent.asset("assets/name") 返回当前应用主题资源的 Blob URL'
         },
         unsupportedNodes: C.unsupportedNodes, restrictions: ['本地文件、命令和桌面支持绑定流程节点，也可通过 SDK resources.request 调用 /local/*；两种方式均需 local.execute 模块权限和已启用、已连接的本地服务。绑定流程每次执行本地节点前校验权限，撤销模块权限会请求取消运行中的应用动作。桌面节点见 /node-types?match=local，平台范围由 /local/desktop 查询', 'HTTP 动作拒绝重定向，请指定最终 URL', '模型调用须明确指定已授权的 serviceId', '不支持捕获请求重放的目标授权', '动作参数 targets 列出 origins、methods、pageIds、pageOperations、modelServiceIds；生命周期命令也需声明'],
         runtime: '同源动态资源；浏览器须支持扩展 Service Worker 的导航和脚本 fetch 分发，此平台路径尚未实测。远程脚本不支持。', guidance: C.guidance
@@ -225,6 +252,12 @@
     handlers.GET['/apps/capabilities/ui/{componentId}'] = async function (r) { return result(r, 'AppUiComponent', root.AppUiContract.describe(r.params.componentId)); };
     handlers.GET['/apps/dependency'] = async function (r) { return result(r, 'AppDependency', await service.readDependency(r.query.uri)); };
     handlers.GET['/apps/{appId}'] = async function (r) { return result(r, 'App', await service.summary(r.params.appId)); };
+    function permissionResult(request, app) {
+      return result(request, 'AppPermissions', { appId: app.appId, name: app.name, revision: app.revision, permissions: app.permissions });
+    }
+    handlers.GET['/apps/{appId}/permissions'] = async function (request) {
+      return permissionResult(request, await service.summary(request.params.appId));
+    };
     handlers.GET['/apps/{appId}/draft'] = async function (r) { return result(r, 'AppDraft', await service.getCode(r.params.appId, 'draft')); };
     handlers.GET['/apps/{appId}/published'] = async function (r) { return result(r, 'AppPublished', await service.getCode(r.params.appId, 'published')); };
     ['draft', 'published'].forEach(function (slot) {
@@ -265,6 +298,13 @@
       var app = await service.patchMetadata(r.params.appId, expected(r), r.patch);
       if (!trusted(context) && context.conversationId) await service.bindConversation(context.conversationId, app.appId);
       return result(r, 'App', app);
+    };
+    handlers.PATCH['/apps/{appId}/permissions'] = async function (request) {
+      var appId = request.params.appId;
+      var saved = await service.patchResourcePermission(appId, expected(request), request.patch);
+      var response = permissionResult(request, saved.app);
+      response.receipt = { performed: saved.changed ? 'yes' : 'no' };
+      return response;
     };
     handlers.PATCH['/apps/{appId}/draft'] = async function (r, context) {
       var current = await draftForEdit(r);

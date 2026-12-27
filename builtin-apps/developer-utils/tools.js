@@ -4,7 +4,7 @@ const imageSample = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAAL
 const profiles = [
   { id: 'unixtime', tool: 'time', title: 'Unix 时间转换', english: 'Unix Time Converter', group: '检查与预览', operations: ['inspect'], fixed: ['sourceZone'], defaults: { unit: 'auto' }, sample: '1729166400', description: '输入时间戳或日期即刻转换；支持 + − × ÷ 数值运算。' },
   { id: 'jsonformatter', tool: 'json', title: 'JSON 格式化 / 校验', english: 'JSON Format / Validate', icon: '{}', group: '格式化', operations: ['format', 'minify', 'sort', 'repair', 'schema', 'jsonpath', 'jmespath'], sample: jsonSample, options: { schema: '{"type":"object","required":["project"]}' }, description: '输入后自动格式化；格式化、压缩和排序均支持先用 JSONPath 提取内容，也可切换查询或 Schema 校验。' },
-  { id: 'base64encode', tool: 'base64', title: 'Base64 文本编解码', english: 'Base64 String Encode / Decode', icon: '64', group: '编码与解码', sample: 'Hello, 开发者！', decodeSample: 'SGVsbG8sIOS4lueVjO+8gQ==' },
+  { id: 'base64encode', tool: 'base64', title: 'Base64 编解码', english: 'Base64 String File PDF Encode / Decode', icon: '64', group: '编码与解码', fixed: ['outputEncoding', 'inputEncoding'], defaults: { outputEncoding: 'download' }, sample: 'Hello, 开发者！', decodeSample: 'SGVsbG8sIOS4lueVjO+8gQ==' },
   { id: 'base64image', tool: 'base64Image', title: 'Base64 图片编解码', english: 'Base64 Image Encode / Decode', group: '编码与解码', operations: ['decode'], sample: imageSample, description: '左侧粘贴 Base64 或 data URL，右侧自动显示图片；也可以打开图片文件。' },
   { id: 'jwt', tool: 'jwt', title: 'JWT 调试', english: 'JWT Debugger', group: '检查与预览', sample: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJkZW1vIiwibmFtZSI6IkRldmVsb3BlciBVdGlscyIsImlhdCI6MTcyOTE2NjQwMH0.c2FtcGxl', description: '自动拆分 Header、Payload 和签名；填写 HMAC 密钥后验签。支持 HS256 / HS384 / HS512。' },
   { id: 'regextester', tool: 'regex', title: '正则表达式', english: 'RegExp Tester', group: '检查与预览', operations: ['inspect'], sample: 'Contact alice@example.com or bob@example.org', options: { expression: '[\\w.+-]+@[\\w.-]+\\.[a-z]{2,}', flags: 'gi' }, description: '输入表达式后自动高亮匹配；输出模板支持 $0、$1、命名分组和 \\n。' },
@@ -86,20 +86,20 @@ export function visibleFields(entry, operation, values) {
   if (entry.id === 'hashing') return only(['uppercase']);
   if (entry.id === 'linesortdedupe') return only(['sortMode', 'duplicates']);
   if (entry.id === 'curl2code') return [];
-  if (entry.id === 'base64encode') return only(['urlSafe']);
+  if (entry.id === 'base64encode') return operation === 'encode' ? only(['urlSafe']) : [];
   if (entry.id === 'base64image') return [];
   if (['hex2ascii', 'ascii2hex'].includes(entry.id)) return [];
   if (entry.id === 'numberbase') return only(['to']);
   if (entry.tool === 'code') return fields.filter(key => (operation !== 'minify' || key !== 'indent') && (values.language === 'sql' || !['dialect', 'keywordCase'].includes(key)));
   if (entry.tool === 'serialize' && entry.fixed) return only(values.to === 'csv' ? ['delimiter', 'flatten'] : values.from === 'csv' ? ['delimiter', 'indent'] : ['json', 'phpObject'].includes(values.to) ? ['indent'] : []);
-  if (entry.id === 'jsonformatter') return only(['indent', operation === 'schema' ? 'schema' : 'expression']);
+  if (entry.id === 'jsonformatter') return only(operation === 'schema' ? ['schema'] : operation === 'repair' ? [] : ['format', 'sort'].includes(operation) ? ['indent', 'expression'] : ['expression']);
   if (entry.tool === 'json') return only(operation === 'toCode' ? ['language', 'name', ...(values.language === 'swift' ? ['plainTypes', 'declaration', 'mutable', 'multiFile', ...(values.declaration === 'class' ? ['nsObject'] : []), ...(!values.plainTypes ? ['codingKeys', 'jsonMethods', 'urlSession', 'alamofire'] : [])] : [])] : operation === 'schema' ? ['schema'] : ['jsonpath', 'jmespath'].includes(operation) ? ['expression'] : ['format', 'sort'].includes(operation) ? ['indent'] : []);
   if (entry.tool === 'time') return only({ inspect: ['unit', 'zone'], timestamp: ['unit'], now: ['unit'], timezone: ['zone'], add: ['amount', 'interval'], difference: ['other'] }[operation] || []);
-  if (entry.tool === 'uuid') return only(operation === 'validate' ? [] : operation === 'nanoId' ? ['count'] : operation === 'ulid' ? ['count', 'uppercase'] : ['v3', 'v5'].includes(operation) ? ['count', 'namespace', 'uppercase', 'hyphens'] : ['count', 'uppercase', 'hyphens']);
+  if (entry.tool === 'uuid') return only(operation === 'nanoId' ? ['count'] : operation === 'ulid' ? ['count', 'uppercase'] : ['v3', 'v5'].includes(operation) ? ['namespace', 'uppercase', 'hyphens'] : ['count', 'uppercase', 'hyphens']);
   if (entry.tool === 'regex') return only(operation === 'inspect' ? ['expression', 'flags', 'template'] : operation === 'replace' ? ['expression', 'flags', 'replacement'] : ['expression', 'flags']);
   if (entry.tool === 'text') return only(operation === 'sort' ? ['descending'] : operation === 'processLines' ? ['sortMode', 'duplicates'] : operation === 'transform' ? ['transformation', 'search', 'replacement', 'regular', 'escapeCharacters'] : []);
   if (entry.tool === 'diffs') return [];
-  if (entry.tool === 'qrCode') return only(['level', 'cellSize', 'margin', 'imageFormat', 'image', 'imageSize']);
+  if (entry.tool === 'qrCode') return operation === 'parse' ? [] : only(['level', 'cellSize', 'margin', 'imageFormat', 'image', 'imageSize']);
   if (entry.tool === 'crontab') return only(operation === 'describe' ? [] : operation === 'inspect' ? ['count', 'zone'] : ['count', 'zone', 'start']);
   return fields;
 }
@@ -108,7 +108,6 @@ export function sampleFor(entry, operation) {
   if (entry.tool === 'qrCode' && operation === 'parse') return null;
   if (['decode', 'unescape'].includes(operation) && entry.decodeSample !== undefined) return entry.decodeSample;
   if (entry.tool === 'uuid' && ['v3', 'v5'].includes(operation)) return 'example.com';
-  if (entry.tool === 'time' && !['timestamp', 'now'].includes(operation)) return '2026-10-17T08:00:00+08:00';
   if (entry.tool === 'json' && operation === 'unescape') return '"Hello\\nDeveloper Utils"';
   return entry.sample ?? null;
 }

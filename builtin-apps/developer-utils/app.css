@@ -22,22 +22,25 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 #tools { flex: 1; overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 0 2px 8px; scrollbar-width: thin; }
 .tool-link { display: flex; gap: 10px; width: 100%; justify-content: flex-start; border: 0; background: transparent; padding: 7px 8px; margin-bottom: 2px; text-align: left; font-size: 12px; min-height: 34px; }
 .tool-link:hover { background: var(--bg-hover); }
-.tool-link[aria-current=page] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.tool-link[aria-current=page] { color: var(--accent); background: var(--accent-soft); }
+.tool-link:focus-visible { outline-offset: -2px; }
 .tool-link .nav-icon { display: inline-grid; place-items: center; flex: 0 0 22px; width: 22px; height: 22px; color: var(--text-secondary); }
 .nav-icon svg { display: block; width: 20px; height: 20px; min-width: 20px; min-height: 20px; flex: none; }
 .tool-link[aria-current=page] .nav-icon { color: var(--accent); }
-.tool-link .nav-label { overflow: hidden; text-overflow: ellipsis; }
+.tool-link .nav-label { min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
 .nav-empty { padding: 8px; color: var(--text-secondary); }
 .sidebar-footer { display: flex; justify-content: space-between; align-items: center; padding: 8px 6px; border-top: 1px solid var(--border); font-size: 11px; color: var(--text-secondary); }
 .sidebar-footer button { border: 0; background: transparent; font-size: 11px; min-height: 24px; padding: 2px 6px; }
 .workspace { display: flex; flex-direction: column; padding: 0 8px; min-width: 0; min-height: 0; overflow: hidden; }
 .workspace :where(button, input:not([type]), input[type=text], input[type=search], input[type=number], select) { min-height: 28px; padding: 4px 8px; font-size: 12px; line-height: 1.5; }
 .workspace-header, .notice, .action-bar, .workspace-footer { flex-shrink: 0; }
-.workspace-header { position: relative; display: flex; align-items: center; justify-content: center; min-height: 58px; }
-.heading { min-width: 0; width: min(70%, 550px); text-align: center; }
+.workspace-header { display: flex; align-items: center; justify-content: center; min-height: 46px; }
+.heading { min-width: 0; overflow-wrap: anywhere; }
 .heading h1 { margin: 0; padding: 3px 8px; font-size: 16px; }
 #subtitle, .tool-description { display: none; }
-.theme-label { position: absolute; right: 0; color: var(--text-secondary); font-size: 10px; }
+.theme-label { display: none; }
+.developer-utils .notice { margin: 0 0 8px; overflow-wrap: anywhere; max-height: 22dvh; overflow: auto; }
+.developer-utils .notice a { font-weight: 600; }
 .notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--accent-soft); }
 .action-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding-bottom: 8px; }
 .action-bar label { color: var(--text-secondary); font-size: 12px; }
@@ -47,7 +50,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .primary { padding-inline: 8px; }
 .primary kbd { font: 10px var(--font-body); opacity: .7; margin-left: 8px; }
 .action-hint { margin-left: auto; font-size: 11px; color: var(--text-secondary); }
-.options { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 12px; }
 .options:empty { display: none; }
 .option-field { display: flex; flex-direction: column; gap: 6px; font-size: 11px; color: var(--text-secondary); min-width: 0; }
 .option-field:has(> input[type=checkbox]) { flex-direction: row; align-items: center; min-height: 28px; }
@@ -56,6 +59,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .options[data-tool=jsonformatter] .option-field { flex-direction: row; align-items: center; }
 .options[data-tool=jsonformatter] .option-field > span { flex: 0 0 72px; }
 .options[data-tool=jsonformatter] textarea { flex: 1; min-width: 0; height: 36px; min-height: 36px; max-height: 36px; padding: 7px 8px; resize: none; overflow: auto; }
+.developer-utils .options[data-tool=jsonformatter] [data-field=schema] textarea { height: 110px; max-height: 20dvh; resize: vertical; }
 .option-field input[type=checkbox] { flex-shrink: 0; margin: 0; }
 .option-actions { display: flex; gap: 6px; }
 .option-actions button { flex: 1; min-width: 0; }
@@ -71,6 +75,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .panel-bar h2 { margin: 0 auto 0 0; font-size: 12px; }
 .panel-bar > select { width: auto; min-width: 0; max-width: 100%; }
 .panel-bar > .panel-format { width: 100%; }
+.developer-utils .panel-bar > a.panel-format { font-size: 12px; overflow-wrap: anywhere; }
 .panel-bar > :is(.panel-format, .result-tabs, .image-text-actions) { order: 1; }
 .editors:is([data-layout=columns], [data-layout=stacked], [data-layout=diff]) #input-panel > .options { max-height: 25dvh; overflow: auto; padding-top: 8px; border-top: 1px solid var(--control-border); }
 #output-panel .panel-bar > .panel-actions { order: 1; }
@@ -82,6 +87,13 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .panel-bar .option-field input[type=checkbox] { margin: 0; align-self: center; }
 .editor-panel > .option-field { padding: 0; }
 .panel-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.developer-utils .panel-bar > *, .developer-utils .panel-bar .option-field > :is(input, select), .developer-utils .panel-actions > * { min-width: 0; max-width: 100%; }
+.developer-utils .operation-buttons button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.developer-utils .panel-footer, .developer-utils #status { overflow-wrap: anywhere; }
+.developer-utils #status { max-height: 14dvh; overflow: auto; }
+.developer-utils .workspace-footer { flex-wrap: wrap; gap: 4px 12px; }
+.developer-utils .value-row input { min-width: 0; flex: 1; }
+.developer-utils .option-field input[type=password] { width: 100%; min-width: 0; min-height: 28px; padding: 4px 8px; font-size: 12px; }
 .panel-actions button { padding: 4px 7px; min-height: 28px; font-size: 12px; }
 page-code-editor { display: block; --code-height: 240px; min-height: 0; border: 0; border-radius: 0; }
 page-code-editor::part(toolbar) { display: none; }
@@ -219,6 +231,11 @@ page-code-editor::part(toolbar) { display: none; }
 #preview img { display: block; max-width: 100%; max-height: 480px; margin: 8px auto; background: var(--bg); border-radius: var(--radius); }
 .editors[data-tool=base64image] #preview { display: grid; place-items: center; grid-template-rows: minmax(0, 1fr); background: var(--bg-muted); }
 .editors[data-tool=base64image] #preview img { max-height: 100%; margin: 0; object-fit: contain; }
+.developer-utils .editors[data-tool=base64encode] .base64-source { display: flex; flex: 1; align-content: center; align-items: center; justify-content: center; flex-wrap: wrap; min-height: 90px; gap: 8px; padding: 8px; font-size: 12px; overflow-wrap: anywhere; background: var(--bg-muted); border-radius: var(--control-radius); }
+.developer-utils .base64-source:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.developer-utils .editors[data-tool=base64encode] #preview { display: flex; flex-direction: column; align-items: center; justify-content: safe center; gap: 8px; font-size: 12px; background: var(--bg-muted); }
+.developer-utils .editors[data-tool=base64encode] #preview img { max-height: 100%; min-height: 0; margin: 0; object-fit: contain; }
+.developer-utils .editors[data-tool=base64encode] #preview a { padding: 4px 12px; border: 1px solid var(--accent); border-radius: var(--radius); }
 .editors[data-tool=base64image] #result-tabs { display: none; }
 .image-text-actions { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
 .image-text-actions select { width: auto; }
@@ -263,6 +280,15 @@ page-code-editor::part(toolbar) { display: none; }
 @media (max-width: 1100px) { .developer-utils { grid-template-columns: 220px minmax(0, 1fr); } .workspace { padding-inline: 8px; } .action-hint { display: none; } }
 @media (max-width: 850px) {
   .editors, .editors[data-layout], .editors[data-tool] { grid-template-columns: minmax(0, 1fr); }
+  .developer-utils .editors { grid-auto-rows: minmax(280px, 1fr); }
+  .developer-utils .editors[data-layout=compact] { grid-template-rows: auto minmax(260px, 1fr); }
+  .developer-utils .editors[data-layout=diff] { grid-template-rows: repeat(3, minmax(240px, 1fr)); }
+  .developer-utils .editors[data-layout=generator] .operation-buttons { flex-direction: row; flex-wrap: wrap; }
+  .developer-utils .editors[data-tool=loremipsum] { grid-template-rows: auto minmax(260px, 1fr); }
+  .developer-utils .editor-panel > page-code-editor, .developer-utils .result-body, .developer-utils .regex-editor, .developer-utils .inspect-input { min-height: 135px; }
+  .developer-utils .panel-bar > .option-field { flex-wrap: wrap; white-space: normal; }
+  .developer-utils .result-table { grid-template-columns: minmax(0, 34%) minmax(0, 1fr); }
+  .developer-utils .result-table dt { overflow-wrap: anywhere; }
   .regex-results { grid-template-columns: minmax(0, 1fr); }
   .editors[data-tool=unixtime] .value-grid, .editors[data-layout=compact] #input-panel { grid-template-columns: minmax(0, 1fr); }
 }
@@ -270,9 +296,9 @@ page-code-editor::part(toolbar) { display: none; }
   .developer-utils { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .sidebar { position: static; height: auto; max-height: min(240px, 30dvh); overflow: auto; padding: 8px; border-right: 0; border-bottom: 1px solid var(--border); gap: 8px; }
   .brand { padding-bottom: 2px; }
-  #tools { max-height: 125px; flex: auto; }
+  #tools { min-height: 72px; max-height: 125px; flex: auto; }
   .sidebar-footer { display: none; }
-  .workspace-header { min-height: 58px; }
+  .workspace-header { min-height: 38px; }
   .heading h1 { font-size: 15px; }
   .workspace { padding-inline: 8px; }
   .theme-label { display: none; }

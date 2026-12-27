@@ -127,6 +127,8 @@
     }
 
     var destroyed = false;
+    var initialStateRevealed = false;
+    var focusRequested = false;
     var pendingConsent = null;
     var host = null;
     var panel = null;
@@ -703,7 +705,7 @@
       if (inFlight) {
         var method = String(inFlight.method || '');
         if (method === 'ASK_USER') return '工具调用：请求用户输入';
-        var operation = listView.describeOperation(method, inFlight.canonicalUri);
+        var operation = listView.describeOperation(method, inFlight.requestTarget || inFlight.canonicalUri);
         return operation ? '工具调用：' + operation : '工具调用：' + listView.toolTitle(method);
       }
       var last = lastTopicEvent();
@@ -868,6 +870,7 @@
         event && (event.sequence || event.order) || 0,
         event && event.status || '',
         detail.status || '',
+        event && JSON.stringify(event.requestMetrics),
         event && event.__live ? Number(event.at) || 0 : 0,
         event && Number(event.startedAt) || 0,
         event && Number(event.durationMs) || 0,
@@ -2289,7 +2292,7 @@
       var active = metadata.activeGeneration || null;
       var terminal = active && ['completed', 'failed', 'cancelled', 'truncated', 'blocked'].indexOf(active.state) !== -1;
       var page = conversationEventWindowPage();
-      var projectedPage = listView.projectPage(page || {});
+      var projectedPage = listView.projectPage(page || {}, metadata);
       var assistant = assistantById(metadata.assistantId) || {};
       var inFlightTool = active && !terminal && active.inFlightTool && active.inFlightTool.method
         ? active.inFlightTool : null;
@@ -2314,7 +2317,7 @@
       }
       if (inFlightTool) {
         var toolCallId = String(inFlightTool.toolCallId || '');
-        var operation = listView.describeOperation(inFlightTool.method, inFlightTool.canonicalUri)
+        var operation = listView.describeOperation(inFlightTool.method, inFlightTool.requestTarget || inFlightTool.canonicalUri)
           || listView.toolTitle(inFlightTool.method);
         var liveTool = {
           id: 'live-tool-execution:' + (toolCallId || String(inFlightTool.startedAt || Date.now())),
@@ -3395,6 +3398,23 @@
       panelPositionController.init();
     }
 
+    function focusInput() {
+      if (destroyed) return;
+      focusRequested = true;
+      if (!initialStateRevealed) return;
+      focusRequested = false;
+      if (pendingConsent) return;
+      closeContextPopover(false);
+      if (recordingDrawer && !recordingDrawer.hidden) {
+        recordingDrawer.hidden = true;
+        panel.classList.remove('recording-open');
+        recordingLibraryButton.setAttribute('aria-expanded', 'false');
+      }
+      setExpanded(true, false);
+      renderMessages({ preserveScroll: true });
+      if (input && !input.disabled) input.focus({ preventScroll: true });
+    }
+
     function revealInitialState() {
       if (destroyed || !host) return;
       if (panel) panel.classList.add('positioning');
@@ -3407,7 +3427,8 @@
           refreshPanelPosition();
           host.style.visibility = 'visible';
           if (panel) panel.classList.remove('positioning');
-          if (expanded && input && !input.disabled) input.focus();
+          initialStateRevealed = true;
+          if (focusRequested) focusInput();
         });
       });
     }
@@ -3525,6 +3546,7 @@
 
     return Object.freeze({
       destroy: destroy,
+      focusInput: focusInput,
       refresh: function () { return refreshState({ quiet: true }); },
     });
   }

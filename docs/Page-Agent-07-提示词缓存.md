@@ -31,7 +31,8 @@ System Core 保持系统规则的权威，guidance 是 user 层方法，运行�
 - System Core 或提示词行为版本；
 - 模型可见的工具集合或 schema；
 - 服务、协议适配、请求地址或模型；
-- Journal checkpoint 或上下文替换边界。
+- Journal checkpoint 或上下文替换边界；
+- 助手主动卸载并改变上下文时，`contextEpoch` 追加 `:offload:<成功操作序号>`。失败或重复操作未改变内容时不追加。
 
 思考级别、采样、惩罚、输出上限和本地预算属于单次请求参数，不计入缓存周期标识。
 
@@ -46,8 +47,21 @@ System Core 保持系统规则的权威，guidance 是 user 层方法，运行�
 | `systemPromptHash`、`toolSchemaHash` | 系统提示词和工具 schema 标识 |
 | `profileGuidanceHash`、`prefixProfileGuidanceText` | 当前 profile guidance 标识及前缀中的文本 |
 | `requestGuidanceHash` | 当前请求 guidance 标识 |
+| `toolOffloads` | 本次新增的自动卸载判定，按工具终态序号保存规则、预算和回执形式，不复制工具原文 |
 
 后续请求按消息数量和 hash 校验已发送前缀，包括运行时消息。同一缓存周期内前缀不一致时返回 `PROMPT_PREFIX_CHANGED`。
+
+新结果在首次组包时按[自动卸载规则](./Page-Agent-10-ARP协议.md#自动卸载)选择原结果或回执。同批按工具消息顺序计量，前一项按实际采用的投影扣量；已验证的上一请求有实报时只估算其后新增部分，否则从系统、工具、消息与协议开销估算。
+
+同一构建中的摘要和预览沿用这一选择。主请求写入 Journal 后，已发送的结果不因余量、模型或校准变化重新判定：有记录的复用回执，其余保留原投影。历史请求未记录判定时，沿用最近一次主请求快照中的回执。自动卸载不改变已发送前缀，也不单独开启缓存周期。
+
+### 话题内容的生命周期
+
+卸载只将选中的明细移出上下文，原始记录和工具回执保留。系统自动压缩时用摘要替代明细；压缩失败则保留原内容。
+
+摘要跨轮保留，直到被替换或卸载。后续摘要不再使用已卸载的内容。卸载或查阅旧摘要不会展开原文。
+
+[查回详情](./Page-Agent-09-ARP工具调用.md#查回已卸载的对话详情)取决于当前话题和分支的权限及原记录是否仍在，与提示词缓存命中无关。
 
 ## 工具变化与上下文预算
 
@@ -85,4 +99,8 @@ measured_input = inputTokens + cacheReadTokens + cacheWriteTokens
 
 Responses 缓存随正常请求建立，命中量记录在 `cacheReadTokens`；`cacheWriteTokens` 为零不表示未建立缓存。
 
-trace、事件和 Provider usage 保留缓存字段，界面不单独展示缓存指标。
+配置中心和网页内对话面板按请求显示以下指标，未知或仅有估算值时显示 `—`：
+
+- `Req`：本轮请求序号，从 1 开始，不计独立摘要请求。
+- `Tokens`：↑ 输入（含缓存读写），↓ 输出。
+- `Cache`：缓存读取量占本次输入的百分比，四舍五入为整数。

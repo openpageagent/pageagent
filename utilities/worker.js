@@ -3,7 +3,7 @@
 // Third-party browser bundles expect window; this aliases the Worker, not a DOM.
 self.window = self;
 // Fixed packaged imports remain available; tools cannot open a network connection.
-self.fetch = function () { return Promise.reject(new Error('离线工具禁止联网')); };
+self.fetch = function () { return Promise.reject(new Error('内置工具不允许联网')); };
 for (const name of ['XMLHttpRequest', 'WebSocket', 'EventSource', 'WebTransport']) {
   Object.defineProperty(self, name, { value: undefined, configurable: false, writable: false });
 }
