@@ -71,15 +71,15 @@
         root.require.config({ paths: { vs: base.slice(0, -1) } });
         // MV3 workers use packaged URLs. JavaScript shares Monaco's TypeScript service.
         root.MonacoEnvironment = { getWorker: function (_, label) {
-          var files = { json: 'json.worker-Csf_TLih.js', css: 'css.worker-BpD9FCKP.js', html: 'html.worker-CLuInTTy.js', javascript: 'ts.worker-g3pjEjl4.js' };
-          return new Worker(base + 'assets/' + (files[label] || 'editorWebWorkerMain-DEgFqX2K.js'));
+          var files = { json: 'json.worker-BJDtq78O.js', css: 'css.worker-lEaMCAnc.js', html: 'html.worker-rsc3ukne.js', javascript: 'ts.worker-UVPVlqGu.js' };
+          return new Worker(base + 'assets/' + (files[label] || 'editorWebWorkerMain-BzwloDwN.js'));
         } };
         function loadEditor() {
           // Use the editor core and four services, without the all-language entry.
           // The toggleHighContrast chunk also registers find, formatting and completion actions.
           root.require([
-            'vs/editor', 'vs/monaco.contribution-C7tY_xnl', 'vs/monaco.contribution-BuX2NvO2',
-            'vs/monaco.contribution-CY2lwFI8', 'vs/monaco.contribution-D1-wBxcq', 'vs/toggleHighContrast-DuqAmExZ'
+            'vs/editor', 'vs/monaco.contribution-BRs4bdz5', 'vs/monaco.contribution-ChoOM5Gg',
+            'vs/monaco.contribution-DbKqsbmO', 'vs/monaco.contribution-DKFaWvum', 'vs/toggleHighContrast-CmI6H2gJ'
           ], function (monaco, css, html, typescript, json) {
             try {
               root.monaco = monaco;
@@ -104,8 +104,8 @@
   function configure(monaco) {
     // JSON registers its own tokenizer. These are the only additional code languages.
     [
-      { id: 'html', extensions: ['.html', '.htm'], aliases: ['HTML', 'html'], mimetypes: ['text/html'], module: 'vs/html-BTio3wpy' },
-      { id: 'javascript', extensions: ['.js', '.mjs', '.cjs', '.jsx'], aliases: ['JavaScript', 'javascript', 'js'], mimetypes: ['text/javascript', 'application/javascript'], module: 'vs/javascript-B_IYblwB' },
+      { id: 'html', extensions: ['.html', '.htm'], aliases: ['HTML', 'html'], mimetypes: ['text/html'], module: 'vs/html-DTxBj26n' },
+      { id: 'javascript', extensions: ['.js', '.mjs', '.cjs', '.jsx'], aliases: ['JavaScript', 'javascript', 'js'], mimetypes: ['text/javascript', 'application/javascript'], module: 'vs/javascript-BiL3JN6i' },
       { id: 'css', extensions: ['.css'], aliases: ['CSS', 'css'], mimetypes: ['text/css'], module: 'vs/css-CaeNmE3S' }
     ].forEach(function (entry) {
       var loadingLanguage;
@@ -285,7 +285,7 @@
       else if (language === 'javascript') await root.monaco.languages.typescript.getJavaScriptWorker();
       else if (language === 'html' || language === 'css') {
         await new Promise(function (resolve, reject) {
-          root.require([language === 'html' ? 'vs/htmlMode-aw5QYZo7' : 'vs/cssMode-eIUIN_ru'], resolve, reject);
+          root.require([language === 'html' ? 'vs/htmlMode-DFBg6CMj' : 'vs/cssMode-DpEkhVlW'], resolve, reject);
         });
       }
       if (!this._editor || this.disabled) return;

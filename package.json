@@ -16,9 +16,9 @@
   "dependencies": {
     "@cordisjs/core": "3.18.1",
     "croner": "10.0.1",
-    "dompurify": "3.4.15",
+    "dompurify": "3.4.17",
     "marked": "14.0.0",
-    "monaco-editor": "0.57.0",
+    "monaco-editor": "0.58.0",
     "turndown": "7.2.4",
     "turndown-plugin-gfm": "1.0.2"
   }

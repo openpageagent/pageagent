@@ -9,8 +9,8 @@
 | @cordisjs/core | 3.18.1 | 内置能力插件生命周期和依赖注入 | [MIT](dependencies/cordis/LICENSE) |
 | croner | 10.0.1 | 浏览器端定时任务 | [MIT](dependencies/croner/LICENSE) |
 | marked | 14.0.0 | Markdown / GFM 解析 | [MIT](dependencies/marked/LICENSE.md) |
-| dompurify | 3.4.15 | HTML 净化 | [Apache-2.0](dependencies/dompurify/LICENSE)（上游亦提供 MPL-2.0） |
-| monaco-editor | 0.57.0 | 代码编辑与差异对比 | [MIT](dependencies/monaco/LICENSE) |
+| dompurify | 3.4.17 | HTML 净化 | [Apache-2.0](dependencies/dompurify/LICENSE)（上游亦提供 MPL-2.0） |
+| monaco-editor | 0.58.0 | 代码编辑与差异对比 | [MIT](dependencies/monaco/LICENSE) |
 | turndown | 7.2.4 | HTML 转 Markdown | [MIT](dependencies/turndown/NOTICE.md) |
 | turndown-plugin-gfm | 1.0.2 | Turndown GFM 支持 | [MIT](dependencies/turndown/NOTICE.md) |
 | clean-css-cli | 5.6.3 | 发布包 CSS 压缩 | MIT |
@@ -48,7 +48,7 @@ Koishi 核心及上述适配器随 MCP 单文件打包，[Koishi／Satori／Cord
 ## 随包代码与归属
 
 - marked 和 DOMPurify：使用对应版本的官方预构建 UMD 文件，内容未经修改；DOMPurify 按 Apache-2.0 分发。
-- Monaco Editor：使用 0.57.0 的部分预构建 `min/vs/` 文件，内容未经修改；第三方组件声明见 [ThirdPartyNotices.txt](dependencies/monaco/ThirdPartyNotices.txt)。
+- Monaco Editor：使用 0.58.0 的部分预构建 `min/vs/` 文件，内容未经修改；内嵌 DOMPurify 3.4.17，依赖 @vscode/diff 0.0.2-145（[MIT](dependencies/monaco/VSCODE_DIFF_LICENSE)）。其他第三方组件声明见 [ThirdPartyNotices.txt](dependencies/monaco/ThirdPartyNotices.txt)。
 - Cordis Core 3.18.1 与其依赖 Cosmokit 1.6.2：使用上游已发布文件，添加局部浏览器加载包装；来源、修改范围及许可证见 [Cordis 声明](dependencies/cordis/NOTICE.md)。
 - pi-mono：部分 Provider 流式处理、消息转换、JSON 修复和错误归一化代码由其改编，采用 MIT License。版权归属及完整许可见 [PI_UPSTREAM_NOTICE.md](agent/providers/PI_UPSTREAM_NOTICE.md)。
 

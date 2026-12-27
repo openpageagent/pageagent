@@ -496,8 +496,8 @@ Project root must contain MCP server source or bundle: <项目根目录>
 脚本默认使用所在项目的源码或解压文件。也可指定发布目录，例如：
 
 ```bash
-./docker/mcp-server/build.sh mcp-server ./dist/page-agent-server-1.4.0
-./docker/build.sh page-agent ./dist/page-agent-extension-1.4.0
+./docker/mcp-server/build.sh mcp-server ./dist/page-agent-server-1.4.1
+./docker/build.sh page-agent ./dist/page-agent-extension-1.4.1
 ```
 
 纯服务端部署只需第一条命令。相对路径以当前执行目录为准。
